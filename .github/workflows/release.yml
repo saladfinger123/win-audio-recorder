@@ -1,0 +1,101 @@
+name: Build and Release Windows Binaries
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+          - arch: arm64
+            runner: windows-11-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        shell: pwsh
+        run: |
+          irm https://astral.sh/uv/install.ps1 | iex
+          "$env:USERPROFILE\.local\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install Python 3.13
+        shell: pwsh
+        run: uv python install 3.13
+
+      - name: Run unit tests
+        shell: pwsh
+        run: uv run --python 3.13 --with soundcard --with soundfile --with numpy python -m unittest discover -s tests -v
+
+      - name: Build single-file executable
+        shell: pwsh
+        run: |
+          uv run --python 3.13 --with soundcard --with soundfile --with numpy --with pyinstaller pyinstaller `
+            --onefile --console --clean `
+            --name "win-audio-recorder-win-${{ matrix.arch }}" `
+            --collect-data soundcard `
+            --collect-all _soundfile_data `
+            --hidden-import _cffi_backend `
+            record_audio.py
+
+      - name: Smoke test built executable
+        shell: pwsh
+        run: |
+          $exe = "dist\win-audio-recorder-win-${{ matrix.arch }}.exe"
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-audio-recorder-win-${{ matrix.arch }}
+          path: dist\win-audio-recorder-win-${{ matrix.arch }}.exe
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+
+    steps:
+      - name: Download built executables
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path artifacts -Filter "*.exe" | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Out-File -FilePath artifacts\SHA256SUMS.txt -Encoding utf8
+          Get-Content artifacts\SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $files = @(
+            "artifacts\win-audio-recorder-win-x64.exe",
+            "artifacts\win-audio-recorder-win-arm64.exe",
+            "artifacts\SHA256SUMS.txt"
+          )
+          gh release create "${{ github.ref_name }}" @files --title "${{ github.ref_name }}" --generate-notes
