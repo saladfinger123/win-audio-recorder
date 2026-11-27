@@ -98,4 +98,4 @@ jobs:
             "artifacts\win-audio-recorder-win-arm64.exe",
             "artifacts\SHA256SUMS.txt"
           )
-          gh release create "${{ github.ref_name }}" @files --title "${{ github.ref_name }}" --generate-notes
+          gh release create "${{ github.ref_name }}" @files --repo "${{ github.repository }}" --title "${{ github.ref_name }}" --generate-notes
