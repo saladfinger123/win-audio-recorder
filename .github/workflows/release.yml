@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build:
-    name: Build (${{ matrix.arch }})
+    name: Build CLI (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -66,9 +66,71 @@ jobs:
           name: win-audio-recorder-win-${{ matrix.arch }}
           path: dist\win-audio-recorder-win-${{ matrix.arch }}.exe
 
+  build-gui:
+    name: Build GUI (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Print Rust toolchain version
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "gui -> target"
+
+      - name: Run Rust GUI unit tests
+        shell: pwsh
+        working-directory: gui
+        run: cargo test --locked --target ${{ matrix.target }}
+
+      - name: Build Rust GUI release executable
+        shell: pwsh
+        working-directory: gui
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\win-audio-recorder-gui.exe" "dist\win-audio-recorder-gui-win-${{ matrix.arch }}.exe" -Force
+
+      - name: Smoke test built GUI executable
+        shell: pwsh
+        working-directory: gui
+        run: |
+          $exe = "dist\win-audio-recorder-gui-win-${{ matrix.arch }}.exe"
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload GUI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-audio-recorder-gui-win-${{ matrix.arch }}
+          path: gui\dist\win-audio-recorder-gui-win-${{ matrix.arch }}.exe
+
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, build-gui]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
 
@@ -94,6 +156,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $files = @(
+            "artifacts\win-audio-recorder-gui-win-x64.exe",
+            "artifacts\win-audio-recorder-gui-win-arm64.exe",
             "artifacts\win-audio-recorder-win-x64.exe",
             "artifacts\win-audio-recorder-win-arm64.exe",
             "artifacts\SHA256SUMS.txt"

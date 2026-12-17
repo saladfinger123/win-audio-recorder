@@ -6,3 +6,4 @@ dist/
 .venv/
 *.mp3
 *.wav
+gui/target/
