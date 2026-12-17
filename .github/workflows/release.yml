@@ -51,6 +51,15 @@ jobs:
             --collect-data soundcard `
             --collect-all _soundfile_data `
             --hidden-import _cffi_backend `
+            --exclude-module tkinter `
+            --exclude-module _tkinter `
+            --exclude-module idlelib `
+            --exclude-module turtledemo `
+            --exclude-module turtle `
+            --exclude-module pydoc `
+            --exclude-module doctest `
+            --exclude-module pdb `
+            --exclude-module curses `
             record_audio.py
 
       - name: Smoke test built executable

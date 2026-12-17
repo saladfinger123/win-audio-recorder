@@ -291,17 +291,24 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     }
 }
 
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 fn format_tray_tooltip(state: TrayVisualState) -> String {
     match state.phase {
         TrayRecordingPhase::Recording { elapsed_secs } => {
-            format!("Win Audio Recorder — 录音中 {}", format_hms(elapsed_secs as f64))
+            format!(
+                "Win Audio Recorder v{APP_VERSION} — 录音中 {}",
+                format_hms(elapsed_secs as f64)
+            )
         }
-        TrayRecordingPhase::PendingSave => "Win Audio Recorder — 待确认保存录音".to_string(),
+        TrayRecordingPhase::PendingSave => {
+            format!("Win Audio Recorder v{APP_VERSION} — 待确认保存录音")
+        }
         TrayRecordingPhase::Idle => {
             if state.meeting_reminder_enabled {
-                "Win Audio Recorder — 待机（会议提醒已开启）".to_string()
+                format!("Win Audio Recorder v{APP_VERSION} — 待机（会议提醒已开启）")
             } else {
-                "Win Audio Recorder — 待机".to_string()
+                format!("Win Audio Recorder v{APP_VERSION} — 待机")
             }
         }
     }
@@ -484,14 +491,18 @@ mod tests {
             meeting_reminder_enabled: true,
             startup_enabled: false,
         };
-        assert!(format_tray_tooltip(idle).contains("会议提醒已开启"));
+        let idle_tip = format_tray_tooltip(idle);
+        assert!(idle_tip.contains("会议提醒已开启"));
+        assert!(idle_tip.contains(&format!("v{APP_VERSION}")));
 
         let rec = TrayVisualState {
             phase: TrayRecordingPhase::Recording { elapsed_secs: 125 },
             meeting_reminder_enabled: true,
             startup_enabled: false,
         };
-        assert!(format_tray_tooltip(rec).contains("00:02:05"));
+        let rec_tip = format_tray_tooltip(rec);
+        assert!(rec_tip.contains("00:02:05"));
+        assert!(rec_tip.contains(&format!("v{APP_VERSION}")));
     }
 
     #[test]

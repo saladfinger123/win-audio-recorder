@@ -80,6 +80,8 @@ fn recording_pulse_animation() -> Animation {
         .with_max_fps(24.0)
 }
 
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub(crate) const FONT_UI: &str = "Microsoft YaHei UI";
 pub(crate) const FONT_MONO: &str = "Cascadia Mono";
 
@@ -640,7 +642,9 @@ impl Render for RecorderView {
                             // 9. 保存成功结果面板
                             .when_some(last_result.as_ref(), |el, res| {
                                 el.child(self.render_saved_panel(p, res, copied_to_clipboard, cx))
-                            }),
+                            })
+                            // 10. 底部机身铭牌与版本号
+                            .child(render_chassis_footer(p)),
                     ),
             )
     }
@@ -2374,6 +2378,29 @@ fn render_warning_strip(p: Palette, warnings: &[String]) -> impl IntoElement {
                 .text_color(rgb(p.warn_fg))
                 .child(format!("提示：{w}"))
         }))
+}
+
+fn render_chassis_footer(p: Palette) -> impl IntoElement {
+    div()
+        .pt_0p5()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .font_family(FONT_MONO)
+                .text_size(px(10.0))
+                .text_color(rgb(p.text_muted))
+                .child("WIN AUDIO RECORDER · WASAPI"),
+        )
+        .child(
+            div()
+                .font_family(FONT_MONO)
+                .font_features(tnum())
+                .text_size(px(10.5))
+                .text_color(rgb(p.text_muted))
+                .child(format!("v{APP_VERSION}")),
+        )
 }
 
 pub(crate) fn format_code(fmt: OutputFormat) -> &'static str {

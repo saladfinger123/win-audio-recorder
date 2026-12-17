@@ -1,5 +1,4 @@
 use anyhow::{Context as _, Result};
-use chrono::Local;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,6 +15,7 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{FOLDERID_Documents, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -54,11 +54,20 @@ pub fn get_recordings_dir() -> PathBuf {
     get_documents_dir().join("Recordings")
 }
 
+/// 使用 Win32 原生 `GetLocalTime` 生成 `YYYYMMDD_HHMM` 本地时间戳，避免引入外部日期库。
+fn local_timestamp_stem() -> String {
+    let st = unsafe { GetLocalTime() };
+    format!(
+        "{:04}{:02}{:02}_{:02}{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute
+    )
+}
+
 /// 在指定目录生成不冲突的文件路径（`<prefix>YYYYMMDD_HHMM<suffix>.<ext>`，冲突时自动追加 `_1`、`_2`...）。
 fn next_unique_path(dir: &Path, prefix: &str, suffix: &str, ext: &str) -> Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let ext = ext.trim_start_matches('.');
-    let stem = Local::now().format("%Y%m%d_%H%M").to_string();
+    let stem = local_timestamp_stem();
 
     let mut candidate = dir.join(format!("{prefix}{stem}{suffix}.{ext}"));
     let mut idx = 1usize;

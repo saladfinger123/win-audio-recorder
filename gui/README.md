@@ -1,6 +1,10 @@
 # win-audio-recorder GUI (Rust + GPUI)
 
-基于 Rust 与 [GPUI](https://crates.io/crates/gpui) 实现的原生 Windows（x64 / ARM64）桌面图形界面（独立置于 `gui/` 目录，与根目录 Python CLI 共存）。
+[![Latest Release](https://img.shields.io/github/v/release/saladfinger123/win-audio-recorder?style=for-the-badge&label=VERSION&color=FF4D00)](https://github.com/saladfinger123/win-audio-recorder/releases/latest)
+[![下载 GUI 版 Windows x64](https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD_GUI_%E7%89%88-Windows_x64-FF4D00?style=for-the-badge)](https://github.com/saladfinger123/win-audio-recorder/releases/latest/download/win-audio-recorder-gui-win-x64.exe)
+[![下载 GUI 版 Windows ARM64](https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD_GUI_%E7%89%88-Windows_ARM64-18181B?style=for-the-badge)](https://github.com/saladfinger123/win-audio-recorder/releases/latest/download/win-audio-recorder-gui-win-arm64.exe)
+
+基于 Rust 与 [GPUI](https://crates.io/crates/gpui) 实现的原生 Windows（x64 / ARM64）桌面图形界面（独立置于 `gui/` 目录，与根目录 Python CLI 共存，当前版本 `v1.2.1`）。
 
 ## 功能特性
 

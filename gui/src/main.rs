@@ -195,7 +195,7 @@ fn open_or_focus_main_window(
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
         titlebar: Some(TitlebarOptions {
-            title: Some("录制电脑音频 — Win Audio Recorder".into()),
+            title: Some(format!("录制电脑音频 — Win Audio Recorder v{VERSION}").into()),
             ..Default::default()
         }),
         is_resizable: true,

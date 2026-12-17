@@ -33,7 +33,7 @@ import numpy as np
 import soundcard as sc
 import soundfile as sf
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 CAPTURE_RATE = 48000
 BLOCK_FRAMES = 4800  # 100 ms；同时为 3 的整数倍，便于 48k -> 16k 降采样
@@ -499,7 +499,7 @@ def record_session(
     out_path = _next_output_path(fmt.ext, output_override)
     _clear_console()
     print("=" * 64)
-    print(f" {APP_TITLE}")
+    print(f" {APP_TITLE} v{__version__}")
     print("=" * 64)
     print_device_lines(speaker, mic)
     print(f"输出文件：{out_path}")
@@ -668,7 +668,7 @@ def main() -> int:
     while True:
         _clear_console()
         print("=" * 64)
-        print(f" {APP_TITLE}（WASAPI Loopback + 麦克风混录）")
+        print(f" {APP_TITLE} v{__version__}（WASAPI Loopback + 麦克风混录）")
         print("=" * 64)
         speaker, loopback, mic = detect_devices()
         print_device_lines(speaker, mic)

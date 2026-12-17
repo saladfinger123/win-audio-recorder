@@ -1,8 +1,21 @@
 # win-audio-recorder
 
+[![Latest Release](https://img.shields.io/github/v/release/saladfinger123/win-audio-recorder?style=for-the-badge&label=VERSION&color=FF4D00)](https://github.com/saladfinger123/win-audio-recorder/releases/latest)
+[![Windows x64 & ARM64](https://img.shields.io/badge/Windows-x64%20%7C%20ARM64-18181B?style=for-the-badge)](https://github.com/saladfinger123/win-audio-recorder/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-4A4A50?style=for-the-badge)](LICENSE)
+
 Windows **x64** 与 **ARM64** 通用会议录音工具（提供 **Rust + GPUI 原生图形界面版** 与 **Python 命令行版**）：基于 WASAPI Loopback 同步录制系统播放音频与默认麦克风输入，并混音保存为适合语音转录与会议纪要的音频文件（无需手动开启「立体声混音」）。
 
 > Lightweight Windows x64 & ARM64 WASAPI loopback + microphone meeting audio recorder (native Rust + GPUI desktop app & Python CLI) outputting transcription-ready MP3/WAV files.
+
+### 立即下载（当前版本 `v1.2.1`）
+
+[![下载 GUI 版 Windows x64](https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD_GUI_%E7%89%88-Windows_x64_(%E6%8E%A8%E8%8D%90)-FF4D00?style=for-the-badge)](https://github.com/saladfinger123/win-audio-recorder/releases/latest/download/win-audio-recorder-gui-win-x64.exe)
+[![下载 GUI 版 Windows ARM64](https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD_GUI_%E7%89%88-Windows_ARM64-FF4D00?style=for-the-badge)](https://github.com/saladfinger123/win-audio-recorder/releases/latest/download/win-audio-recorder-gui-win-arm64.exe)
+[![下载 CLI 版 Windows x64](https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD_CLI_%E7%89%88-Windows_x64-18181B?style=for-the-badge)](https://github.com/saladfinger123/win-audio-recorder/releases/latest/download/win-audio-recorder-win-x64.exe)
+[![下载 CLI 版 Windows ARM64](https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD_CLI_%E7%89%88-Windows_ARM64-18181B?style=for-the-badge)](https://github.com/saladfinger123/win-audio-recorder/releases/latest/download/win-audio-recorder-win-arm64.exe)
+
+> 查看全部历史版本与更新日志：[GitHub Releases](https://github.com/saladfinger123/win-audio-recorder/releases) ｜ 校验文件：[SHA256SUMS.txt](https://github.com/saladfinger123/win-audio-recorder/releases/latest/download/SHA256SUMS.txt)
 
 ## 核心特性
 
@@ -18,17 +31,17 @@ Windows **x64** 与 **ARM64** 通用会议录音工具（提供 **Rust + GPUI �
 
 ### 方式一：直接下载可执行文件（推荐）
 
-前往 [Releases](https://github.com/saladfinger123/win-audio-recorder/releases) 下载对应系统架构的单文件 `.exe`：
+最新正式版（`v1.2.1`）提供免安装单文件 `.exe`，按系统架构直接点击下载：
 
-- **图形界面版（Rust + GPUI 原生应用，推荐）**：
-  - Intel / AMD Windows（x64）：`win-audio-recorder-gui-win-x64.exe`
-  - Snapdragon / Windows on ARM（ARM64）：`win-audio-recorder-gui-win-arm64.exe`
-  - 详情见 [`gui/README.md`](gui/README.md)（支持 Field 亮色 / Obsidian 暗色双主题、OLED 声波与 24 段 LED 电平表、后台托盘常驻、会议开始自动弹出提醒卡片一键录制、窗口自适应高度以及停录后选择是否保存）。
-- **命令行版（Python CLI）**：
-  - Intel / AMD Windows（x64）：`win-audio-recorder-win-x64.exe`
-  - Snapdragon / Windows on ARM（ARM64）：`win-audio-recorder-win-arm64.exe`
+| 版本 | 适用平台 | 直接下载 |
+| --- | --- | --- |
+| **图形界面版（Rust + GPUI，推荐）** | Intel / AMD Windows（x64） | [win-audio-recorder-gui-win-x64.exe](https://github.com/saladfinger123/win-audio-recorder/releases/latest/download/win-audio-recorder-gui-win-x64.exe) |
+| **图形界面版（Rust + GPUI，推荐）** | Snapdragon / Windows on ARM（ARM64） | [win-audio-recorder-gui-win-arm64.exe](https://github.com/saladfinger123/win-audio-recorder/releases/latest/download/win-audio-recorder-gui-win-arm64.exe) |
+| **命令行版（Python CLI）** | Intel / AMD Windows（x64） | [win-audio-recorder-win-x64.exe](https://github.com/saladfinger123/win-audio-recorder/releases/latest/download/win-audio-recorder-win-x64.exe) |
+| **命令行版（Python CLI）** | Snapdragon / Windows on ARM（ARM64） | [win-audio-recorder-win-arm64.exe](https://github.com/saladfinger123/win-audio-recorder/releases/latest/download/win-audio-recorder-win-arm64.exe) |
 
-双击运行即可开始使用；如需命令行版桌面快捷方式，可将 `.exe` 与 [`install.ps1`](install.ps1) 放在同一目录后右键「使用 PowerShell 运行」。
+- 图形界面版详情见 [`gui/README.md`](gui/README.md)（支持 Field 亮色 / Obsidian 暗色双主题、OLED 声波与 24 段峰值保持 LED 电平表、后台托盘常驻、会议开始自动弹出提醒卡片一键录制、窗口自适应高度以及停录后选择是否保存）。
+- 双击运行即可开始使用；如需命令行版桌面快捷方式，可将 `.exe` 与 [`install.ps1`](install.ps1) 放在同一目录后右键「使用 PowerShell 运行」。
 
 ### 方式二：通过 `uv` 从源码运行
 
