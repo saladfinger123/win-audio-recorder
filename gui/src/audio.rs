@@ -15,7 +15,10 @@ use crate::platform;
 
 pub const CAPTURE_RATE: u32 = 48_000;
 const MIX_CHUNK_FRAMES: usize = 960; // 20 ms @ 48 kHz; divisible by 3 for 16 kHz downsample
-const MAX_CAPTURE_BUFFER_SAMPLES: usize = CAPTURE_RATE as usize * 2;
+const WAVEFORM_CHUNKS_PER_BAR: u8 = 2; // 40 ms per bar (25 Hz) to match 30 Hz UI refresh without jumping
+const MAX_CAPTURE_BUFFER_SAMPLES: usize = CAPTURE_RATE as usize / 4; // 250 ms 上限，抑制时钟漂移累积不同步
+const JITTER_BUFFER_SECS: f64 = 0.04; // 40 ms 抖动缓冲，避免 Windows 15.6 ms 调度错拍补零咔哒声
+const MAX_CATCHUP_FRAMES: u64 = CAPTURE_RATE as u64 * 2; // 超过 2 秒视为休眠/时钟跳变，跳过挂起空白段
 pub const WAVEFORM_BARS: usize = 48;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +35,7 @@ impl OutputFormat {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Mp3 => "MP3 单声道 48000 Hz",
@@ -39,6 +43,7 @@ impl OutputFormat {
         }
     }
 
+    #[allow(dead_code)]
     pub fn short_label(self) -> &'static str {
         match self {
             Self::Mp3 => "MP3 · 48kHz",
@@ -163,6 +168,8 @@ pub struct RecordingResult {
 
 pub struct ActiveRecording {
     stop_flag: Arc<AtomicBool>,
+    pub path: PathBuf,
+    pub format: OutputFormat,
     pub metrics: Arc<RecorderMetrics>,
     pub started_at: Instant,
     join_handle: Option<JoinHandle<Result<RecordingResult>>>,
@@ -182,6 +189,7 @@ impl ActiveRecording {
             None => platform::next_output_path(&platform::get_recordings_dir(), config.format.ext())?,
         };
 
+        let format = config.format;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let metrics = Arc::new(RecorderMetrics::new());
         let started_at = Instant::now();
@@ -189,7 +197,7 @@ impl ActiveRecording {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
         let thread_stop = Arc::clone(&stop_flag);
         let thread_metrics = Arc::clone(&metrics);
-        let thread_path = out_path;
+        let thread_path = out_path.clone();
 
         let join_handle = thread::Builder::new()
             .name("war-mixer".into())
@@ -198,6 +206,8 @@ impl ActiveRecording {
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 stop_flag,
+                path: out_path,
+                format,
                 metrics,
                 started_at,
                 join_handle: Some(join_handle),
@@ -420,6 +430,33 @@ impl AudioWriter {
     }
 }
 
+struct MixerPacer {
+    origin: Instant,
+    base_frames: u64,
+}
+
+impl MixerPacer {
+    fn new(now: Instant) -> Self {
+        Self {
+            origin: now,
+            base_frames: 0,
+        }
+    }
+
+    /// 返回当前应写入的目标总帧数，以及是否检测到超过 2 秒的系统休眠/时钟跳变。
+    fn target_frames(&mut self, now: Instant, frames_written: u64) -> (u64, bool) {
+        let elapsed = now.saturating_duration_since(self.origin).as_secs_f64();
+        let buffered_elapsed = (elapsed - JITTER_BUFFER_SECS).max(0.0);
+        let target = self.base_frames + (buffered_elapsed * CAPTURE_RATE as f64) as u64;
+        if target.saturating_sub(frames_written) > MAX_CATCHUP_FRAMES {
+            self.origin = now;
+            self.base_frames = frames_written;
+            return (frames_written, true);
+        }
+        (target, false)
+    }
+}
+
 fn mixer_loop(
     config: RecordingConfig,
     out_path: PathBuf,
@@ -427,14 +464,6 @@ fn mixer_loop(
     metrics: Arc<RecorderMetrics>,
     ready_tx: std::sync::mpsc::Sender<Result<()>>,
 ) -> Result<RecordingResult> {
-    let mut writer = match AudioWriter::open(&out_path, config.format) {
-        Ok(w) => w,
-        Err(err) => {
-            let _ = ready_tx.send(Err(anyhow!("{err}")));
-            return Err(err);
-        }
-    };
-
     let sys_buf = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(
         MAX_CAPTURE_BUFFER_SAMPLES,
     )));
@@ -523,13 +552,31 @@ fn mixer_loop(
         None
     };
 
+    // 音频流就绪后再创建目标文件，避免启动失败时残留 0B/44B 坏文件
+    let mut writer = match AudioWriter::open(&out_path, config.format) {
+        Ok(w) => w,
+        Err(err) => {
+            stop_flag.store(true, Ordering::Relaxed);
+            let _ = sys_handle.join();
+            if let Some(mh) = mic_handle {
+                let _ = mh.join();
+            }
+            let _ = ready_tx.send(Err(anyhow!("{err}")));
+            return Err(err);
+        }
+    };
+
+    let had_mic = mic_handle.is_some();
     let _ = ready_tx.send(Ok(()));
 
-    let start = Instant::now();
+    let mut pacer = MixerPacer::new(Instant::now());
     let mut frames_written_48k: u64 = 0;
     let mut sys_chunk = vec![0.0f32; MIX_CHUNK_FRAMES];
     let mut mic_chunk = vec![0.0f32; MIX_CHUNK_FRAMES];
     let mut mixed_chunk = vec![0.0f32; MIX_CHUNK_FRAMES];
+    let mut waveform_acc_peak = 0.0f32;
+    let mut waveform_acc_chunks: u8 = 0;
+    let mut io_err: Option<anyhow::Error> = None;
 
     while !stop_flag.load(Ordering::Relaxed) {
         if !sys_alive.load(Ordering::Relaxed) {
@@ -539,7 +586,12 @@ fn mixer_loop(
             break;
         }
 
-        let target_frames = (start.elapsed().as_secs_f64() * CAPTURE_RATE as f64) as u64;
+        let (target_frames, jumped) = pacer.target_frames(Instant::now(), frames_written_48k);
+        if jumped {
+            metrics.push_warning("检测到系统休眠或时钟跳变，已跳过挂起空白段。".to_string());
+            continue;
+        }
+
         if target_frames.saturating_sub(frames_written_48k) >= MIX_CHUNK_FRAMES as u64 {
             drain_chunk(&sys_buf, &mut sys_chunk);
             if mic_alive.load(Ordering::Relaxed) {
@@ -551,35 +603,74 @@ fn mixer_loop(
                 mixed_chunk.copy_from_slice(&sys_chunk);
             }
 
-            metrics.push_waveform(compute_level(&mixed_chunk));
-            let bytes = writer.write_mono_48k(&mixed_chunk)?;
-            frames_written_48k += MIX_CHUNK_FRAMES as u64;
-            metrics
-                .frames_written
-                .store(frames_written_48k, Ordering::Relaxed);
-            metrics.bytes_written.store(bytes, Ordering::Relaxed);
+            waveform_acc_peak = waveform_acc_peak.max(compute_level(&mixed_chunk));
+            waveform_acc_chunks += 1;
+            if waveform_acc_chunks >= WAVEFORM_CHUNKS_PER_BAR {
+                metrics.push_waveform(waveform_acc_peak);
+                waveform_acc_peak = 0.0;
+                waveform_acc_chunks = 0;
+            }
+            match writer.write_mono_48k(&mixed_chunk) {
+                Ok(bytes) => {
+                    frames_written_48k += MIX_CHUNK_FRAMES as u64;
+                    metrics
+                        .frames_written
+                        .store(frames_written_48k, Ordering::Relaxed);
+                    metrics.bytes_written.store(bytes, Ordering::Relaxed);
+                }
+                Err(err) => {
+                    metrics.stopped_unexpectedly.store(true, Ordering::Relaxed);
+                    metrics.push_warning(format!("写入录音文件失败：{err}"));
+                    stop_flag.store(true, Ordering::Relaxed);
+                    io_err = Some(err);
+                    break;
+                }
+            }
         } else {
             thread::sleep(Duration::from_millis(8));
         }
     }
 
-    // 尽量写入缓冲里已有的末尾数据，保证短录音和收尾段完整
-    for _ in 0..10 {
+    // 无论正常停录还是写入异常，均先置位并回收全部采集线程，杜绝 WASAPI 线程泄漏
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = sys_handle.join();
+    if let Some(mh) = mic_handle {
+        let _ = mh.join();
+    }
+
+    if let Some(err) = io_err {
+        return Err(err);
+    }
+
+    // 采集线程全部退出后，排空系统声与麦克风残留尾音（含系统静音但人声说话的最后残片）
+    for _ in 0..20 {
         let sys_avail = sys_buf.lock().map(|b| b.len()).unwrap_or(0);
-        if sys_avail < MIX_CHUNK_FRAMES {
+        let mic_avail = if had_mic {
+            mic_buf.lock().map(|b| b.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        let avail = sys_avail.max(mic_avail);
+        if avail == 0 {
             break;
         }
-        drain_chunk(&sys_buf, &mut sys_chunk);
-        if mic_alive.load(Ordering::Relaxed) {
-            drain_chunk(&mic_buf, &mut mic_chunk);
-            for i in 0..MIX_CHUNK_FRAMES {
+        let chunk_len = if avail >= MIX_CHUNK_FRAMES {
+            MIX_CHUNK_FRAMES
+        } else {
+            // 向上对齐 3 的倍数，保证 WAV 48k->16k 降采样不丢尾帧
+            avail.div_ceil(3) * 3
+        };
+        drain_chunk(&sys_buf, &mut sys_chunk[..chunk_len]);
+        if had_mic {
+            drain_chunk(&mic_buf, &mut mic_chunk[..chunk_len]);
+            for i in 0..chunk_len {
                 mixed_chunk[i] = mix_frame(sys_chunk[i], mic_chunk[i]);
             }
         } else {
-            mixed_chunk.copy_from_slice(&sys_chunk);
+            mixed_chunk[..chunk_len].copy_from_slice(&sys_chunk[..chunk_len]);
         }
-        let bytes = writer.write_mono_48k(&mixed_chunk)?;
-        frames_written_48k += MIX_CHUNK_FRAMES as u64;
+        let bytes = writer.write_mono_48k(&mixed_chunk[..chunk_len])?;
+        frames_written_48k += chunk_len as u64;
         metrics
             .frames_written
             .store(frames_written_48k, Ordering::Relaxed);
@@ -587,11 +678,6 @@ fn mixer_loop(
     }
 
     writer.finish()?;
-
-    let _ = sys_handle.join();
-    if let Some(mh) = mic_handle {
-        let _ = mh.join();
-    }
 
     let file_size_bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
     metrics.bytes_written.store(file_size_bytes, Ordering::Relaxed);
@@ -633,7 +719,7 @@ fn capture_loop(
     let _ = wasapi::initialize_mta();
 
     let setup = open_capture_client(device_dir, stream_dir, device_id.as_deref());
-    let (audio_client, capture_client, h_event, active_fmt) = match setup {
+    let (audio_client, capture_client, h_event, active_fmt, fell_back_to_default) = match setup {
         Ok(v) => v,
         Err(err) => {
             alive_flag.store(false, Ordering::Relaxed);
@@ -641,6 +727,11 @@ fn capture_loop(
             return;
         }
     };
+
+    if fell_back_to_default {
+        let tag = if is_system { "输出" } else { "麦克风" };
+        metrics.push_warning(format!("所选{tag}设备不可用，已自动切换为系统默认设备。"));
+    }
 
     if let Err(err) = audio_client.start_stream() {
         alive_flag.store(false, Ordering::Relaxed);
@@ -657,6 +748,7 @@ fn capture_loop(
     let valid_bits = active_fmt.get_validbitspersample();
 
     let mut raw_bytes: VecDeque<u8> = VecDeque::with_capacity(65_536);
+    let mut resampler = LinearResampler::new(src_rate, CAPTURE_RATE);
     let mut smoothed_level = 0.0f32;
 
     while !stop_flag.load(Ordering::Relaxed) {
@@ -679,11 +771,7 @@ fn capture_loop(
                                 valid_bits,
                             );
                             let mono = to_mono_f32(&interleaved, channels);
-                            let mono_48k = if src_rate != CAPTURE_RATE {
-                                resample_linear(&mono, src_rate, CAPTURE_RATE)
-                            } else {
-                                mono
-                            };
+                            let mono_48k = resampler.process(&mono);
 
                             let lvl = compute_level(&mono_48k);
                             smoothed_level = smoothed_level * 0.45 + lvl * 0.55;
@@ -748,15 +836,41 @@ fn open_capture_client(
     device_dir: Direction,
     stream_dir: Direction,
     device_id: Option<&str>,
-) -> Result<(AudioClient, wasapi::AudioCaptureClient, wasapi::Handle, WaveFormat)> {
+) -> Result<(
+    AudioClient,
+    wasapi::AudioCaptureClient,
+    wasapi::Handle,
+    WaveFormat,
+    bool,
+)> {
     let enumerator = DeviceEnumerator::new().context("创建 WASAPI 枚举器失败")?;
-    let device = match device_id {
-        Some(id) if !id.is_empty() => enumerator
-            .get_device(id)
-            .or_else(|_| enumerator.get_default_device(device_dir))?,
-        _ => enumerator.get_default_device(device_dir)?,
-    };
+    if let Some(id) = device_id
+        && !id.is_empty()
+    {
+        if let Ok(device) = enumerator.get_device(id)
+            && let Ok((c, cap, ev, fmt)) = open_capture_on_device(&device, stream_dir)
+        {
+            return Ok((c, cap, ev, fmt, false));
+        }
+        // 已拔出或失效的设备 ID，回落到系统当前默认活跃设备
+        let fallback = enumerator
+            .get_default_device(device_dir)
+            .context("无法获取系统默认音频设备")?;
+        let (c, cap, ev, fmt) = open_capture_on_device(&fallback, stream_dir)?;
+        return Ok((c, cap, ev, fmt, true));
+    }
 
+    let device = enumerator
+        .get_default_device(device_dir)
+        .context("无法获取系统默认音频设备")?;
+    let (c, cap, ev, fmt) = open_capture_on_device(&device, stream_dir)?;
+    Ok((c, cap, ev, fmt, false))
+}
+
+fn open_capture_on_device(
+    device: &wasapi::Device,
+    stream_dir: Direction,
+) -> Result<(AudioClient, wasapi::AudioCaptureClient, wasapi::Handle, WaveFormat)> {
     let mut client = device.get_iaudioclient().context("激活 IAudioClient 失败")?;
     let mix_fmt = client.get_mixformat().context("读取设备 MixFormat 失败")?;
     let native_channels = (mix_fmt.get_nchannels() as usize).max(1);
@@ -860,7 +974,57 @@ pub fn to_mono_f32(interleaved: &[f32], channels: usize) -> Vec<f32> {
     out
 }
 
+/// 保持跨包相位的线性重采样器（用于设备拒绝 48kHz 自动转换时的兜底），避免包边界咔哒声与采样率漂移。
+struct LinearResampler {
+    src_rate: u32,
+    dst_rate: u32,
+    pos: f64,
+    prev: Option<f32>,
+}
+
+impl LinearResampler {
+    fn new(src_rate: u32, dst_rate: u32) -> Self {
+        Self {
+            src_rate,
+            dst_rate,
+            pos: 0.0,
+            prev: None,
+        }
+    }
+
+    fn process(&mut self, samples: &[f32]) -> Vec<f32> {
+        if samples.is_empty()
+            || self.src_rate == 0
+            || self.dst_rate == 0
+            || self.src_rate == self.dst_rate
+        {
+            return samples.to_vec();
+        }
+        let step = self.src_rate as f64 / self.dst_rate as f64;
+        let est = ((samples.len() as f64) / step).ceil() as usize + 2;
+        let mut out = Vec::with_capacity(est);
+        let last_idx = (samples.len() - 1) as f64;
+        while self.pos < last_idx {
+            let val = if self.pos < 0.0 {
+                let frac = (self.pos + 1.0) as f32;
+                let prev = self.prev.unwrap_or(samples[0]);
+                prev * (1.0 - frac) + samples[0] * frac
+            } else {
+                let idx = self.pos as usize;
+                let frac = (self.pos - idx as f64) as f32;
+                samples[idx] * (1.0 - frac) + samples[idx + 1] * frac
+            };
+            out.push(val);
+            self.pos += step;
+        }
+        self.prev = Some(samples[samples.len() - 1]);
+        self.pos -= samples.len() as f64;
+        out
+    }
+}
+
 /// 线性重采样（仅当设备拒绝 48kHz 自动转换时作为兜底）。
+#[allow(dead_code)]
 pub fn resample_linear(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
     if samples.is_empty() || src_rate == 0 || dst_rate == 0 || src_rate == dst_rate {
         return samples.to_vec();
@@ -943,6 +1107,38 @@ mod tests {
         assert_eq!(mix_frame(-0.7, -0.5), -1.0);
         assert!(compute_level(&[]) == 0.0);
         assert!(compute_level(&[0.25; 64]) > 0.5);
+    }
+
+    #[test]
+    fn test_streaming_linear_resampler_no_drift() {
+        let mut r = LinearResampler::new(44_100, 48_000);
+        let mut total = 0usize;
+        // 100 包 × 441 采样 = 恰好 1.0s @ 44.1kHz，输出应贴近 48,000 采样且无累积漂移
+        for _ in 0..100 {
+            let out = r.process(&[0.5f32; 441]);
+            for &s in &out {
+                assert!((s - 0.5).abs() < 1e-5);
+            }
+            total += out.len();
+        }
+        assert!((47_998..=48_001).contains(&total), "unexpected total={total}");
+    }
+
+    #[test]
+    fn test_mixer_pacer_jitter_and_sleep_jump() {
+        let t0 = Instant::now();
+        let mut pacer = MixerPacer::new(t0);
+        // 40ms 抖动预缓冲期内目标帧数为 0
+        assert_eq!(pacer.target_frames(t0 + Duration::from_millis(20), 0), (0, false));
+        // 60ms 时目标帧数推进到 20ms (960 帧)
+        let (target, jumped) = pacer.target_frames(t0 + Duration::from_millis(60), 0);
+        assert!(!jumped);
+        assert!((950..=970).contains(&target));
+        // 休眠 10 分钟后触发时钟跳变保护，不补写数十分钟纯静音
+        let (target_after_sleep, jumped_after_sleep) =
+            pacer.target_frames(t0 + Duration::from_secs(600), 960);
+        assert!(jumped_after_sleep);
+        assert_eq!(target_after_sleep, 960);
     }
 
     #[test]

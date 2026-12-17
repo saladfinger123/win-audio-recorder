@@ -5,6 +5,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=assets/app.rc");
     println!("cargo:rerun-if-changed=assets/app.ico");
+    println!("cargo:rerun-if-changed=assets/app-recording.ico");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -13,11 +14,13 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let rc_file = manifest_dir.join("assets").join("app.rc");
     let ico_file = manifest_dir.join("assets").join("app.ico");
-    if !rc_file.exists() || !ico_file.exists() {
+    let rec_ico_file = manifest_dir.join("assets").join("app-recording.ico");
+    if !rc_file.exists() || !ico_file.exists() || !rec_ico_file.exists() {
         panic!(
-            "缺少应用图标资源文件：{} / {}",
+            "缺少应用图标资源文件：{} / {} / {}",
             rc_file.display(),
-            ico_file.display()
+            ico_file.display(),
+            rec_ico_file.display()
         );
     }
 

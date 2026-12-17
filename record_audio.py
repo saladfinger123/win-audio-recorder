@@ -17,6 +17,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime
 import io
+import math
 import msvcrt
 import os
 from pathlib import Path
@@ -32,7 +33,7 @@ import numpy as np
 import soundcard as sc
 import soundfile as sf
 
-__version__ = "1.0.0"
+__version__ = "1.2.0"
 
 CAPTURE_RATE = 48000
 BLOCK_FRAMES = 4800  # 100 ms；同时为 3 的整数倍，便于 48k -> 16k 降采样
@@ -209,7 +210,14 @@ def disable_ctrl_c_input():
 
 
 def copy_to_clipboard(text: str) -> bool:
-    if not _USER32.OpenClipboard(None):
+    opened = False
+    for attempt in range(3):
+        if _USER32.OpenClipboard(None):
+            opened = True
+            break
+        if attempt < 2:
+            time.sleep(0.025)
+    if not opened:
         return False
     hmem = None
     try:
@@ -243,6 +251,16 @@ def open_and_select_file(path: Path) -> None:
     subprocess.Popen(f'explorer.exe /select,"{path}"')
 
 
+def _wav_output_format() -> OutputFormat:
+    return OutputFormat(
+        ext=".wav",
+        out_rate=16000,
+        sf_format="WAV",
+        sf_subtype="PCM_16",
+        label="WAV 16-bit PCM 单声道 16000 Hz",
+    )
+
+
 def detect_output_format() -> OutputFormat:
     """优先使用 soundfile 原生单声道 MP3，不支持时降级为 16kHz 16-bit PCM WAV。"""
     try:
@@ -267,13 +285,14 @@ def detect_output_format() -> OutputFormat:
                 )
     except Exception:
         pass
-    return OutputFormat(
-        ext=".wav",
-        out_rate=16000,
-        sf_format="WAV",
-        sf_subtype="PCM_16",
-        label="WAV 16-bit PCM 单声道 16000 Hz",
-    )
+    return _wav_output_format()
+
+
+def resolve_output_format(default_fmt: OutputFormat, output_override: Path | None) -> OutputFormat:
+    """若用户通过 --output 指定 .wav 后缀，自动使用 WAV 16kHz，避免把 MP3 数据写入 .wav。"""
+    if output_override is not None and output_override.suffix.lower() == ".wav":
+        return _wav_output_format()
+    return default_fmt
 
 
 def to_mono(chunk: np.ndarray) -> np.ndarray:
@@ -314,9 +333,11 @@ def _patch_soundcard_propvariant() -> None:
             if ptr is None or ptr == mf._ffi.NULL:
                 return
             self.ptr = mf._ffi.NULL
-            hr = mf._ole32.PropVariantClear(ptr)
-            mf._ole32.CoTaskMemFree(ptr)
-            mf._com.check_error(hr)
+            try:
+                mf._ole32.PropVariantClear(ptr)
+                mf._ole32.CoTaskMemFree(ptr)
+            except Exception:
+                pass
 
     mf._PropVariant = _SafePropVariant
 
@@ -405,6 +426,31 @@ def _capture_worker(
                     break
         if com_inited:
             _OLE32.CoUninitialize()
+
+
+def _pop_latest_mic_chunk(
+    q_mic: queue.Queue[np.ndarray | None],
+    timeout: float = 0.05,
+    max_backlog: int = 2,
+) -> tuple[np.ndarray | None, bool]:
+    """从麦克风队列取块；积压超过阈值时丢弃过旧块，防止麦克风相对系统声永久滞后。"""
+    try:
+        chunk = q_mic.get(timeout=timeout)
+    except queue.Empty:
+        return None, False
+
+    if chunk is None:
+        return None, True
+
+    while q_mic.qsize() > max_backlog:
+        try:
+            newer = q_mic.get_nowait()
+        except queue.Empty:
+            break
+        if newer is None:
+            return None, True
+        chunk = newer
+    return chunk, True
 
 
 def _next_output_path(ext: str, output_override: Path | None) -> Path:
@@ -545,13 +591,12 @@ def record_session(
                         break
 
                     if mic_active:
-                        try:
-                            mic_chunk = q_mic.get(timeout=0.05)
-                            if mic_chunk is None:
-                                mic_active = False
-                                errors.append("麦克风流提前结束，后续片段仅保留系统声音。")
-                                mic_chunk = np.zeros(len(sys_chunk), dtype=np.float32)
-                        except queue.Empty:
+                        mic_chunk, got_mic = _pop_latest_mic_chunk(q_mic, timeout=0.05)
+                        if not got_mic:
+                            mic_chunk = np.zeros(len(sys_chunk), dtype=np.float32)
+                        elif mic_chunk is None:
+                            mic_active = False
+                            errors.append("麦克风流提前结束，后续片段仅保留系统声音。")
                             mic_chunk = np.zeros(len(sys_chunk), dtype=np.float32)
 
                         if len(mic_chunk) != len(sys_chunk):
@@ -578,6 +623,12 @@ def record_session(
         set_console_title(APP_TITLE)
 
     print()  # 换行结束单行状态刷新
+    if frames_written == 0 and errors:
+        try:
+            out_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise RuntimeError("；".join(errors))
     for err in errors:
         print(f"[提示] {err}")
 
@@ -598,8 +649,11 @@ def main() -> int:
         print(f"win-audio-recorder {__version__}")
         return 0
 
+    if args.duration is not None and (not math.isfinite(args.duration) or args.duration <= 0):
+        parser.error("--duration 必须大于 0")
+
     set_console_title(APP_TITLE)
-    fmt = detect_output_format()
+    fmt = resolve_output_format(detect_output_format(), args.output)
 
     if args.duration is not None:
         speaker, loopback, mic = detect_devices()

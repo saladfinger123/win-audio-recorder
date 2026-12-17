@@ -1,11 +1,33 @@
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use chrono::Local;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError, HANDLE,
+    LPARAM, WPARAM,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Console::{
+    ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{FOLDERID_Documents, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_APP,
+};
+use windows::core::{PCWSTR, w};
+
+pub const TRAY_WINDOW_CLASS_NAME: PCWSTR = w!("WinAudioRecorderTrayMsgWnd");
+pub const WM_APP_SHOW_MAIN: u32 = WM_APP + 2;
+const SINGLE_INSTANCE_MUTEX: PCWSTR = w!("Local\\WinAudioRecorderGuiSingleInstance");
+const RUN_REG_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_REG_VALUE: PCWSTR = w!("WinAudioRecorderGUI");
 
 /// 获取当前用户的 Documents 目录（兼容 OneDrive 重定向），失败时回退到 `%USERPROFILE%\Documents`。
 pub fn get_documents_dir() -> PathBuf {
@@ -32,35 +54,80 @@ pub fn get_recordings_dir() -> PathBuf {
     get_documents_dir().join("Recordings")
 }
 
-/// 在指定目录生成不冲突的文件路径（`<prefix>YYYYMMDD_HHMMSS.<ext>`，冲突时自动追加 `_1`、`_2`...）。
-fn next_unique_path(dir: &Path, prefix: &str, ext: &str) -> Result<PathBuf> {
+/// 在指定目录生成不冲突的文件路径（`<prefix>YYYYMMDD_HHMM<suffix>.<ext>`，冲突时自动追加 `_1`、`_2`...）。
+fn next_unique_path(dir: &Path, prefix: &str, suffix: &str, ext: &str) -> Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let ext = ext.trim_start_matches('.');
-    let stem = Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let stem = Local::now().format("%Y%m%d_%H%M").to_string();
 
-    let mut candidate = dir.join(format!("{prefix}{stem}.{ext}"));
+    let mut candidate = dir.join(format!("{prefix}{stem}{suffix}.{ext}"));
     let mut idx = 1usize;
     while candidate.exists() {
-        candidate = dir.join(format!("{prefix}{stem}_{idx}.{ext}"));
+        candidate = dir.join(format!("{prefix}{stem}{suffix}_{idx}.{ext}"));
         idx += 1;
     }
     Ok(candidate)
 }
 
-/// 生成不冲突的下一个输出文件路径（`YYYYMMDD_HHMMSS.<ext>`，冲突时自动追加 `_1`、`_2`...）。
+/// 清洗文件名中的会议标签：剔除 Windows 非法路径字符并将空白折叠为下划线。
+fn sanitize_filename_tag(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_underscore = false;
+    for ch in raw.trim().chars() {
+        if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_underscore && !out.is_empty() {
+                out.push('_');
+                prev_underscore = true;
+            }
+        } else {
+            out.push(ch);
+            prev_underscore = ch == '_';
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+/// 生成不冲突的下一个输出文件路径（`YYYYMMDD_HHMM.<ext>`，冲突时自动追加 `_1`、`_2`...）。
 pub fn next_output_path(dir: &Path, ext: &str) -> Result<PathBuf> {
-    next_unique_path(dir, "", ext)
+    next_unique_path(dir, "", "", ext)
+}
+
+/// 生成带可选会议来源标签的输出文件路径（`YYYYMMDD_HHMM_<tag>.<ext>`，无标签时回退为 `YYYYMMDD_HHMM.<ext>`）。
+pub fn next_output_path_with_tag(dir: &Path, tag: Option<&str>, ext: &str) -> Result<PathBuf> {
+    let clean = tag.map(sanitize_filename_tag).unwrap_or_default();
+    if clean.is_empty() {
+        next_unique_path(dir, "", "", ext)
+    } else {
+        next_unique_path(dir, "", &format!("_{clean}"), ext)
+    }
 }
 
 /// 生成 GUI 录音暂存文件路径（位于系统临时目录下），待用户确认保存后再移入目标目录。
 pub fn next_temp_recording_path(ext: &str) -> Result<PathBuf> {
     let dir = std::env::temp_dir().join("win-audio-recorder");
     let prefix = format!("pending_{}_", std::process::id());
-    next_unique_path(&dir, &prefix, ext)
+    next_unique_path(&dir, &prefix, "", ext)
 }
 
-/// 将暂存录音移动到最终路径；跨卷时自动回退为复制后删除源文件，失败时不删除源文件。
+/// 在 GUI 子系统 Release 构建下，若 stdout 未被重定向则附加父终端控制台，保证 CLI 参数输出可见。
+pub fn attach_parent_console_if_needed() {
+    unsafe {
+        let has_stdout = GetStdHandle(STD_OUTPUT_HANDLE)
+            .is_ok_and(|h| !h.is_invalid() && !h.0.is_null());
+        if !has_stdout {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+/// 将暂存录音移动到最终路径；跨卷时自动回退为复制后删除源文件，失败时不删除源文件，且拒绝覆盖已存在目标。
 pub fn move_file_safe(src: &Path, dst: &Path) -> Result<()> {
+    if dst.exists() {
+        anyhow::bail!("目标文件已存在，已取消移动以避免覆盖：{}", dst.display());
+    }
     if let Some(parent) = dst.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -141,11 +208,10 @@ impl DoubleEscDetector {
         true
     }
 
-    pub fn remaining_secs(&mut self, now: Instant) -> Option<f32> {
+    pub fn remaining_secs(&self, now: Instant) -> Option<f32> {
         let first = self.first_esc_at?;
         let elapsed = now.saturating_duration_since(first).as_secs_f64();
         if elapsed > self.window_secs {
-            self.first_esc_at = None;
             return None;
         }
         Some((self.window_secs - elapsed).max(0.0) as f32)
@@ -163,6 +229,238 @@ impl DoubleEscDetector {
 
     pub fn reset(&mut self) {
         self.first_esc_at = None;
+    }
+}
+
+// ============================================================================
+// 单实例互斥与唤醒
+// ============================================================================
+
+/// 持有进程级命名互斥锁；程序退出时自动释放。
+pub struct SingleInstanceGuard {
+    handle: HANDLE,
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// 尝试获取单实例锁。若已有实例在后台运行，按需授予前台权限并唤醒其主窗口，随后返回 `Ok(None)`。
+pub fn acquire_single_instance_or_wake(wake_existing: bool) -> Result<Option<SingleInstanceGuard>> {
+    unsafe {
+        let handle = CreateMutexW(None, false, SINGLE_INSTANCE_MUTEX)
+            .context("创建单实例互斥锁失败")?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            if wake_existing
+                && let Ok(hwnd) = FindWindowW(TRAY_WINDOW_CLASS_NAME, PCWSTR::null())
+                && !hwnd.is_invalid()
+            {
+                let mut owner_pid: u32 = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut owner_pid));
+                if owner_pid != 0 {
+                    let _ = AllowSetForegroundWindow(owner_pid);
+                }
+                let _ = PostMessageW(Some(hwnd), WM_APP_SHOW_MAIN, WPARAM(0), LPARAM(0));
+            }
+            return Ok(None);
+        }
+        Ok(Some(SingleInstanceGuard { handle }))
+    }
+}
+
+// ============================================================================
+// 轻量零依赖用户配置持久化（%APPDATA%\win-audio-recorder\settings.ini）
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppSettings {
+    pub theme_dark: bool,
+    pub format_wav: bool,
+    pub include_mic: bool,
+    pub meeting_reminder: bool,
+    pub close_to_tray: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme_dark: false,
+            format_wav: false,
+            include_mic: true,
+            meeting_reminder: true,
+            close_to_tray: true,
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn to_ini(&self) -> String {
+        format!(
+            "theme_dark={}\nformat_wav={}\ninclude_mic={}\nmeeting_reminder={}\nclose_to_tray={}\n",
+            self.theme_dark,
+            self.format_wav,
+            self.include_mic,
+            self.meeting_reminder,
+            self.close_to_tray,
+        )
+    }
+
+    pub fn from_ini(raw: &str) -> Self {
+        let mut settings = Self::default();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let parsed = match v.trim() {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => continue,
+            };
+            match k.trim() {
+                "theme_dark" => settings.theme_dark = parsed,
+                "format_wav" => settings.format_wav = parsed,
+                "include_mic" => settings.include_mic = parsed,
+                "meeting_reminder" => settings.meeting_reminder = parsed,
+                "close_to_tray" => settings.close_to_tray = parsed,
+                _ => {}
+            }
+        }
+        settings
+    }
+}
+
+fn settings_file_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("win-audio-recorder").join("settings.ini")
+}
+
+pub fn load_settings() -> AppSettings {
+    let path = settings_file_path();
+    std::fs::read_to_string(&path)
+        .map(|raw| AppSettings::from_ini(&raw))
+        .unwrap_or_default()
+}
+
+pub fn save_settings(settings: &AppSettings) {
+    let path = settings_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, settings.to_ini());
+}
+
+// ============================================================================
+// Windows 开机自启动（HKCU\...\Run，默认关闭，带 --minimized 静默启动到托盘）
+// ============================================================================
+
+fn expected_startup_command() -> Result<String> {
+    let exe = std::env::current_exe().context("获取当前可执行文件路径失败")?;
+    Ok(format!("\"{}\" --minimized", exe.display()))
+}
+
+pub fn is_startup_enabled() -> bool {
+    let Ok(expected) = expected_startup_command() else {
+        return false;
+    };
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            RUN_REG_SUBKEY,
+            Some(0),
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        ) != ERROR_SUCCESS
+        {
+            return false;
+        }
+        let mut size_bytes: u32 = 0;
+        let query_len_ok = RegQueryValueExW(
+            hkey,
+            RUN_REG_VALUE,
+            None,
+            None,
+            None,
+            Some(&mut size_bytes),
+        ) == ERROR_SUCCESS
+            && size_bytes >= 2;
+        let matches = if query_len_ok {
+            let mut wide = vec![0u16; (size_bytes as usize).div_ceil(2)];
+            let mut actual_bytes = (wide.len() * 2) as u32;
+            if RegQueryValueExW(
+                hkey,
+                RUN_REG_VALUE,
+                None,
+                None,
+                Some(wide.as_mut_ptr() as *mut u8),
+                Some(&mut actual_bytes),
+            ) == ERROR_SUCCESS
+            {
+                let u16_len = (actual_bytes as usize / 2).min(wide.len());
+                let raw = String::from_utf16_lossy(&wide[..u16_len]);
+                raw.trim_end_matches('\0').eq_ignore_ascii_case(&expected)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let _ = RegCloseKey(hkey);
+        matches
+    }
+}
+
+pub fn set_startup_enabled(enabled: bool) -> Result<()> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let open_err = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            RUN_REG_SUBKEY,
+            Some(0),
+            KEY_SET_VALUE,
+            &mut hkey,
+        );
+        if open_err != ERROR_SUCCESS {
+            return Err(anyhow::anyhow!(
+                "无法打开 Windows 自启动注册表项（错误码 {}）",
+                open_err.0
+            ));
+        }
+
+        let res = if enabled {
+            let cmd = expected_startup_command()?;
+            let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+            let err = RegSetValueExW(hkey, RUN_REG_VALUE, Some(0), REG_SZ, Some(bytes));
+            if err == ERROR_SUCCESS {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("写入开机自启项失败（错误码 {}）", err.0))
+            }
+        } else {
+            let err = RegDeleteValueW(hkey, RUN_REG_VALUE);
+            if err == ERROR_SUCCESS || err == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("移除开机自启项失败（错误码 {}）", err.0))
+            }
+        };
+
+        let _ = RegCloseKey(hkey);
+        res
     }
 }
 
@@ -220,6 +518,35 @@ mod tests {
     }
 
     #[test]
+    fn test_next_output_path_with_meeting_tag_and_sanitization() {
+        let tmp = std::env::temp_dir().join(format!("war_tag_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let p_zoom = next_output_path_with_tag(&tmp, Some("Zoom"), "mp3").unwrap();
+        let name_zoom = p_zoom.file_name().unwrap().to_str().unwrap();
+        assert!(name_zoom.ends_with("_Zoom.mp3"), "got {name_zoom}");
+
+        std::fs::write(&p_zoom, b"1").unwrap();
+        let p_zoom_dup = next_output_path_with_tag(&tmp, Some("Zoom"), "mp3").unwrap();
+        let name_dup = p_zoom_dup.file_name().unwrap().to_str().unwrap();
+        assert!(name_dup.ends_with("_Zoom_1.mp3"), "got {name_dup}");
+
+        let p_cn = next_output_path_with_tag(&tmp, Some("腾讯会议"), "wav").unwrap();
+        let name_cn = p_cn.file_name().unwrap().to_str().unwrap();
+        assert!(name_cn.ends_with("_腾讯会议.wav"), "got {name_cn}");
+
+        let p_dirty = next_output_path_with_tag(&tmp, Some("Teams: /Call*? "), "mp3").unwrap();
+        let name_dirty = p_dirty.file_name().unwrap().to_str().unwrap();
+        assert!(name_dirty.ends_with("_Teams_Call.mp3"), "got {name_dirty}");
+
+        let p_none = next_output_path_with_tag(&tmp, None, "mp3").unwrap();
+        let name_none = p_none.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name_none.len(), "YYYYMMDD_HHMM.mp3".len());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn test_temp_recording_path_and_move_file_safe() {
         let src = next_temp_recording_path("mp3").unwrap();
         std::fs::write(&src, b"audio-bytes").unwrap();
@@ -230,6 +557,35 @@ mod tests {
         move_file_safe(&src, &dst).unwrap();
         assert!(!src.exists());
         assert_eq!(std::fs::read(&dst).unwrap(), b"audio-bytes");
+
+        // 目标文件已存在时拒绝覆盖，且保留源文件不丢失
+        let src2 = next_temp_recording_path("mp3").unwrap();
+        std::fs::write(&src2, b"new-bytes").unwrap();
+        assert!(move_file_safe(&src2, &dst).is_err());
+        assert!(src2.exists());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"audio-bytes");
+        let _ = std::fs::remove_file(&src2);
+
         let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    #[test]
+    fn test_app_settings_ini_roundtrip_and_resilience() {
+        let custom = AppSettings {
+            theme_dark: true,
+            format_wav: true,
+            include_mic: false,
+            meeting_reminder: false,
+            close_to_tray: true,
+        };
+        let parsed = AppSettings::from_ini(&custom.to_ini());
+        assert_eq!(parsed, custom);
+
+        // 含注释与无效字段时回退到默认值而不崩溃
+        let partial = AppSettings::from_ini("# comment\ntheme_dark=1\nbad_line\nformat_wav=maybe\n");
+        assert!(partial.theme_dark);
+        assert!(!partial.format_wav);
+        assert!(partial.include_mic);
+        assert!(partial.meeting_reminder);
     }
 }

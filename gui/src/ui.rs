@@ -1,58 +1,117 @@
-use crate::audio::{
-    ActiveRecording, CAPTURE_RATE, DeviceSnapshot, OutputFormat, RecordingConfig, RecordingResult,
-    WAVEFORM_BARS, enumerate_devices,
-};
-use crate::platform::{
-    DoubleEscDetector, format_hms, format_size, get_recordings_dir, move_file_safe,
-    next_output_path, next_temp_recording_path, open_and_select_file, open_folder,
-};
+use crate::audio::{OutputFormat, RecordingResult, WAVEFORM_BARS};
+use crate::platform::{format_hms, format_size, open_and_select_file, open_folder};
+use crate::state::{RecorderStore, ThemeMode};
 use gpui::{
-    AssetSource, Bounds, ClipboardItem, Context, FocusHandle, FontFeatures, FontWeight,
-    KeyDownEvent, Pixels, Render, SharedString, Task, Window, div, prelude::*, px, rgb, rgba, size,
-    svg,
+    Animation, AnimationExt as _, AssetSource, Bounds, Context, Entity, FocusHandle, FontFeatures,
+    FontWeight, KeyDownEvent, Pixels, Render, SharedString, SpringAnimation, SpringConfig,
+    Subscription, Window, div, prelude::*, pulsating_between, px, rgb, rgba, size, svg,
 };
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-pub const DEFAULT_WINDOW_WIDTH: f32 = 440.0;
-pub const INITIAL_WINDOW_HEIGHT: f32 = 556.0;
-pub const MIN_WINDOW_WIDTH: f32 = 390.0;
-pub const MIN_WINDOW_HEIGHT: f32 = 360.0;
+pub const DEFAULT_WINDOW_WIDTH: f32 = 464.0;
+pub const INITIAL_WINDOW_HEIGHT: f32 = 644.0;
+pub const MIN_WINDOW_WIDTH: f32 = 420.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 380.0;
 
 const SCREEN_CHROME_MARGIN: f32 = 72.0;
 const AUTO_RESIZE_EPSILON: f32 = 1.0;
 const VIEWPORT_SYNC_EPSILON: f32 = 2.0;
 const METER_SEGMENTS: usize = 24;
+const ESC_DOUBLE_PRESS_WINDOW_SECS: f32 = 2.0;
 
-const FONT_UI: &str = "Microsoft YaHei UI";
-const FONT_MONO: &str = "Cascadia Mono";
+const METER_ATTACK_TAU_SECS: f32 = 0.025;
+const METER_RELEASE_PER_SEC: f32 = 2.2;
+const METER_PEAK_HOLD_SECS: f32 = 0.65;
+const METER_PEAK_FALL_PER_SEC: f32 = 1.1;
+
+/// 硬件音频电平表弹道状态：快起、慢落，带峰值保持（Peak Hold），严格按时间步长推进。
+#[derive(Debug, Clone, Copy, Default)]
+struct MeterBallistics {
+    display: f32,
+    peak: f32,
+    peak_hold_secs: f32,
+}
+
+impl MeterBallistics {
+    fn reset(&mut self) {
+        self.display = 0.0;
+        self.peak = 0.0;
+        self.peak_hold_secs = 0.0;
+    }
+
+    fn update(&mut self, target: f32, dt_secs: f32) {
+        let target = target.clamp(0.0, 1.0);
+        let dt = dt_secs.clamp(0.0, 0.15);
+
+        if target >= self.display {
+            let alpha = if dt <= 0.0 {
+                0.0
+            } else {
+                1.0 - (-dt / METER_ATTACK_TAU_SECS).exp()
+            };
+            self.display += (target - self.display) * alpha;
+            if (target - self.display).abs() < 0.005 {
+                self.display = target;
+            }
+        } else {
+            self.display = (self.display - METER_RELEASE_PER_SEC * dt).max(target);
+        }
+
+        if self.display >= self.peak {
+            self.peak = self.display;
+            self.peak_hold_secs = METER_PEAK_HOLD_SECS;
+        } else if self.peak_hold_secs > 0.0 {
+            self.peak_hold_secs = (self.peak_hold_secs - dt).max(0.0);
+        } else {
+            self.peak = (self.peak - METER_PEAK_FALL_PER_SEC * dt).max(self.display);
+        }
+    }
+}
+
+fn recording_pulse_animation() -> Animation {
+    Animation::new(Duration::from_millis(1400))
+        .repeat_synced()
+        .with_easing(pulsating_between(0.32, 1.0))
+        .with_max_fps(24.0)
+}
+
+pub(crate) const FONT_UI: &str = "Microsoft YaHei UI";
+pub(crate) const FONT_MONO: &str = "Cascadia Mono";
 
 static TABULAR_NUMS: LazyLock<FontFeatures> =
     LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".to_string(), 1)])));
 
-fn tnum() -> FontFeatures {
+pub(crate) fn tnum() -> FontFeatures {
     TABULAR_NUMS.clone()
 }
 
 // ============================================================================
-// 内置纯内存线性 SVG 图标资源（零外部依赖）
+// 内置纯内存线性 SVG 图标资源（统一 1.4px 笔划，零外部依赖）
 // ============================================================================
 
-const ICON_SPEAKER: &str = "icons/speaker.svg";
-const ICON_MIC: &str = "icons/mic.svg";
-const ICON_MIC_OFF: &str = "icons/mic-off.svg";
-const ICON_REFRESH: &str = "icons/refresh.svg";
-const ICON_FOLDER: &str = "icons/folder.svg";
-const ICON_COPY: &str = "icons/copy.svg";
-const ICON_CHEVRON_DOWN: &str = "icons/chevron-down.svg";
-const ICON_CHEVRON_UP: &str = "icons/chevron-up.svg";
-const ICON_CHECK: &str = "icons/check.svg";
-const ICON_TRASH: &str = "icons/trash.svg";
-const ICON_SUN: &str = "icons/sun.svg";
-const ICON_MOON: &str = "icons/moon.svg";
+pub(crate) const ICON_SPEAKER: &str = "icons/speaker.svg";
+pub(crate) const ICON_MIC: &str = "icons/mic.svg";
+pub(crate) const ICON_MIC_OFF: &str = "icons/mic-off.svg";
+pub(crate) const ICON_REFRESH: &str = "icons/refresh.svg";
+pub(crate) const ICON_FOLDER: &str = "icons/folder.svg";
+pub(crate) const ICON_COPY: &str = "icons/copy.svg";
+pub(crate) const ICON_CHEVRON_DOWN: &str = "icons/chevron-down.svg";
+pub(crate) const ICON_CHEVRON_UP: &str = "icons/chevron-up.svg";
+pub(crate) const ICON_CHECK: &str = "icons/check.svg";
+pub(crate) const ICON_TRASH: &str = "icons/trash.svg";
+pub(crate) const ICON_SUN: &str = "icons/sun.svg";
+pub(crate) const ICON_MOON: &str = "icons/moon.svg";
+pub(crate) const ICON_TRAY: &str = "icons/tray.svg";
+pub(crate) const ICON_BELL: &str = "icons/bell.svg";
+pub(crate) const ICON_BELL_OFF: &str = "icons/bell-off.svg";
+pub(crate) const ICON_CLOSE: &str = "icons/close.svg";
+pub(crate) const ICON_SLIDERS: &str = "icons/sliders.svg";
+pub(crate) const ICON_EXTERNAL: &str = "icons/external.svg";
 
 const EMBEDDED_ICONS: &[(&str, &[u8])] = &[
     (
@@ -81,15 +140,15 @@ const EMBEDDED_ICONS: &[(&str, &[u8])] = &[
     ),
     (
         ICON_CHEVRON_DOWN,
-        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 6.2L8 10L11.8 6.2"/></svg>"##,
+        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 6.2L8 10L11.8 6.2"/></svg>"##,
     ),
     (
         ICON_CHEVRON_UP,
-        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 9.8L8 6L11.8 9.8"/></svg>"##,
+        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 9.8L8 6L11.8 9.8"/></svg>"##,
     ),
     (
         ICON_CHECK,
-        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4L6.4 11.6L12.8 4.6"/></svg>"##,
+        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4L6.4 11.6L12.8 4.6"/></svg>"##,
     ),
     (
         ICON_TRASH,
@@ -102,6 +161,30 @@ const EMBEDDED_ICONS: &[(&str, &[u8])] = &[
     (
         ICON_MOON,
         br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12.9 10.1A5.2 5.2 0 0 1 5.9 3.1A5.4 5.4 0 1 0 12.9 10.1Z"/></svg>"##,
+    ),
+    (
+        ICON_TRAY,
+        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.6V9.8"/><path d="M5.4 7.4L8 10L10.6 7.4"/><path d="M2.6 10.6V12.2C2.6 12.86 3.14 13.4 3.8 13.4H12.2C12.86 13.4 13.4 12.86 13.4 12.2V10.6"/></svg>"##,
+    ),
+    (
+        ICON_BELL,
+        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 6.6A3.8 3.8 0 0 1 11.8 6.6C11.8 9.4 13 10.6 13.4 11.2H2.6C3 10.6 4.2 9.4 4.2 6.6Z"/><path d="M6.6 13.1C6.95 13.65 7.44 13.9 8 13.9C8.56 13.9 9.05 13.65 9.4 13.1"/></svg>"##,
+    ),
+    (
+        ICON_BELL_OFF,
+        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5.4 3.9A3.8 3.8 0 0 1 11.8 6.6C11.8 8.2 12.2 9.2 12.6 9.9"/><path d="M4.2 6.6C4.2 9.4 3 10.6 2.6 11.2H10.4"/><path d="M6.6 13.1C6.95 13.65 7.44 13.9 8 13.9C8.56 13.9 9.05 13.65 9.4 13.1"/><path d="M2.2 2.2L13.8 13.8"/></svg>"##,
+    ),
+    (
+        ICON_CLOSE,
+        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round"><path d="M4.2 4.2L11.8 11.8"/><path d="M11.8 4.2L4.2 11.8"/></svg>"##,
+    ),
+    (
+        ICON_SLIDERS,
+        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round"><path d="M2.5 5H6.2"/><path d="M9.8 5H13.5"/><circle cx="8" cy="5" r="1.8"/><path d="M2.5 11H8.2"/><path d="M11.8 11H13.5"/><circle cx="10" cy="11" r="1.8"/></svg>"##,
+    ),
+    (
+        ICON_EXTERNAL,
+        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6.4 9.6L13.2 2.8"/><path d="M9.2 2.8H13.2V6.8"/><path d="M12.4 9.4V12.2C12.4 12.86 11.86 13.4 11.2 13.4H3.8C3.14 13.4 2.6 12.86 2.6 12.2V4.8C2.6 4.14 3.14 3.6 3.8 3.6H6.6"/></svg>"##,
     ),
 ];
 
@@ -125,7 +208,7 @@ impl AssetSource for EmbeddedAssets {
     }
 }
 
-fn icon(path: &'static str, sz: f32, color_hex: u32) -> impl IntoElement {
+pub(crate) fn icon(path: &'static str, sz: f32, color_hex: u32) -> impl IntoElement {
     svg()
         .path(path)
         .size(px(sz))
@@ -134,489 +217,330 @@ fn icon(path: &'static str, sz: f32, color_hex: u32) -> impl IntoElement {
 }
 
 // ============================================================================
-// Teenage Engineering（Field 拉丝铝 / Obsidian 炭黑）双色板 Token
+// Teenage Engineering（Field 拉丝铝 / Obsidian 炭黑）AA 高对比度双色板 Token
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ThemeMode {
-    Field,
-    Obsidian,
+#[derive(Clone, Copy)]
+pub(crate) struct Palette {
+    pub chassis_bg: u32,
+    pub panel_bg: u32,
+    pub panel_hover: u32,
+    pub well_bg: u32,
+    pub oled_bg: u32,
+    pub oled_border: u32,
+    pub grid_line: u32,
+    pub text_primary: u32,
+    pub text_secondary: u32,
+    pub text_muted: u32,
+    pub keycap_bg: u32,
+    pub keycap_border: u32,
+    pub accent: u32,
+    pub accent_hover: u32,
+    pub accent_active: u32,
+    pub accent_tint: u32,
+    pub accent_border: u32,
+    pub action_bg: u32,
+    pub action_hover: u32,
+    pub action_active: u32,
+    pub action_fg: u32,
+    pub action_fg_muted: u32,
+    pub toggle_on: u32,
+    pub toggle_off: u32,
+    pub toggle_thumb: u32,
+    pub warn_bg: u32,
+    pub warn_border: u32,
+    pub warn_fg: u32,
+    pub err_bg: u32,
+    pub err_border: u32,
+    pub err_fg: u32,
 }
 
-impl ThemeMode {
-    fn toggle(self) -> Self {
-        match self {
-            Self::Field => Self::Obsidian,
-            Self::Obsidian => Self::Field,
-        }
-    }
-
-    fn palette(self) -> Palette {
-        match self {
-            Self::Field => Palette {
+impl Palette {
+    pub(crate) fn for_theme(mode: ThemeMode) -> Self {
+        match mode {
+            // Field 拉丝铝亮色：次级文本 >= 7.5:1，辅助文本 >= 5.0:1（WCAG AA）
+            ThemeMode::Field => Self {
                 chassis_bg: 0xECEBE6,
                 panel_bg: 0xE2E1DB,
-                panel_hover: 0xD7D6CF,
-                well_bg: 0xDCDAD3,
+                panel_hover: 0xD6D5CE,
+                well_bg: 0xD8D6CE,
                 oled_bg: 0x141518,
-                oled_border: 0x2A2D34,
+                oled_border: 0x2B2E36,
                 grid_line: 0xCFCFC8,
                 text_primary: 0x18181B,
-                text_secondary: 0x6E6E73,
-                text_muted: 0x8E8E93,
+                text_secondary: 0x4A4A50,
+                text_muted: 0x5E5E64,
                 keycap_bg: 0xF5F4F0,
-                keycap_border: 0xC6C5BD,
+                keycap_border: 0xC4C3BB,
                 accent: 0xFF4D00,
                 accent_hover: 0xE64500,
+                accent_active: 0xCC3D00,
                 accent_tint: 0xFF4D001A,
                 accent_border: 0xFF4D0066,
                 action_bg: 0x18181B,
-                action_hover: 0x2C2C31,
+                action_hover: 0x2B2B30,
+                action_active: 0x0F0F12,
                 action_fg: 0xF5F4F0,
+                action_fg_muted: 0xB4B3AD,
                 toggle_on: 0x18181B,
-                toggle_off: 0xC6C5BD,
+                toggle_off: 0xBCBBB3,
                 toggle_thumb: 0xF5F4F0,
-                warn_bg: 0xE7E2D4,
-                warn_border: 0xC4AA6D,
-                warn_fg: 0x694D14,
-                err_bg: 0xF1E1DA,
+                warn_bg: 0xE8E1CF,
+                warn_border: 0xBD9F5A,
+                warn_fg: 0x5C420E,
+                err_bg: 0xF2DFD7,
                 err_border: 0xFF4D0066,
-                err_fg: 0x9C2D00,
+                err_fg: 0x8F2800,
             },
-            Self::Obsidian => Palette {
+            // Obsidian 炭黑暗色：次级文本 >= 7.8:1，辅助文本 >= 5.5:1（WCAG AA）
+            ThemeMode::Obsidian => Self {
                 chassis_bg: 0x16171A,
                 panel_bg: 0x1E2025,
-                panel_hover: 0x272A31,
+                panel_hover: 0x272A32,
                 well_bg: 0x101114,
                 oled_bg: 0x0E0F12,
-                oled_border: 0x24272F,
+                oled_border: 0x262932,
                 grid_line: 0x2B2E36,
                 text_primary: 0xF2F2F0,
-                text_secondary: 0x8C9099,
-                text_muted: 0x60646E,
-                keycap_bg: 0x23262D,
-                keycap_border: 0x353944,
+                text_secondary: 0xA6AAB5,
+                text_muted: 0x8A8E98,
+                keycap_bg: 0x24272F,
+                keycap_border: 0x383C47,
                 accent: 0xFF4D00,
                 accent_hover: 0xE64500,
+                accent_active: 0xCC3D00,
                 accent_tint: 0xFF4D0024,
                 accent_border: 0xFF4D0077,
                 action_bg: 0xF2F2F0,
-                action_hover: 0xDDDDD8,
+                action_hover: 0xDFDFDA,
+                action_active: 0xCECEC8,
                 action_fg: 0x141518,
+                action_fg_muted: 0x52545C,
                 toggle_on: 0xF2F2F0,
-                toggle_off: 0x333640,
+                toggle_off: 0x363A45,
                 toggle_thumb: 0x16171A,
-                warn_bg: 0x242017,
-                warn_border: 0x7A5E29,
-                warn_fg: 0xE2BF78,
-                err_bg: 0x291814,
+                warn_bg: 0x262116,
+                warn_border: 0x846529,
+                warn_fg: 0xECC980,
+                err_bg: 0x2B1813,
                 err_border: 0xFF4D0077,
-                err_fg: 0xFF9B73,
+                err_fg: 0xFFA480,
             },
         }
     }
 }
 
-#[derive(Clone, Copy)]
-struct Palette {
-    chassis_bg: u32,
-    panel_bg: u32,
-    panel_hover: u32,
-    well_bg: u32,
-    oled_bg: u32,
-    oled_border: u32,
-    grid_line: u32,
-    text_primary: u32,
-    text_secondary: u32,
-    text_muted: u32,
-    keycap_bg: u32,
-    keycap_border: u32,
-    accent: u32,
-    accent_hover: u32,
-    accent_tint: u32,
-    accent_border: u32,
-    action_bg: u32,
-    action_hover: u32,
-    action_fg: u32,
-    toggle_on: u32,
-    toggle_off: u32,
-    toggle_thumb: u32,
-    warn_bg: u32,
-    warn_border: u32,
-    warn_fg: u32,
-    err_bg: u32,
-    err_border: u32,
-    err_fg: u32,
-}
-
 // OLED 内部恒定高对比度读数色板
-const OLED_TEXT_BRIGHT: u32 = 0xF3F3F0;
-const OLED_TEXT_STANDBY: u32 = 0xD2D4DA;
-const OLED_TEXT_MUTED: u32 = 0x7B808C;
-const OLED_HAIRLINE: u32 = 0x22252D;
-const OLED_WAVE_IDLE: u32 = 0x272B34;
-const OLED_WAVE_ACTIVE: u32 = 0xEAEAE6;
-const OLED_SEG_OFF: u32 = 0x22252D;
-const OLED_SEG_NOMINAL: u32 = 0xA3C4AE;
+const OLED_TEXT_BRIGHT: u32 = 0xF4F4F1;
+const OLED_TEXT_STANDBY: u32 = 0xD6D8DE;
+const OLED_TEXT_MUTED: u32 = 0x8E93A0;
+const OLED_HAIRLINE: u32 = 0x242730;
+const OLED_WAVE_IDLE: u32 = 0x2A2E38;
+const OLED_WAVE_ACTIVE: u32 = 0xECECE8;
+const OLED_SEG_OFF: u32 = 0x242730;
+const OLED_SEG_NOMINAL: u32 = 0x9BC2A8;
 const OLED_SEG_AMBER: u32 = 0xF59E0B;
 const OLED_ACCENT: u32 = 0xFF4D00;
 
 // ============================================================================
-// 视图状态与交互逻辑
+// 主窗口视图（绑定 App 级 RecorderStore，销毁主窗口不丢失录音状态）
 // ============================================================================
 
 pub struct RecorderView {
     pub focus_handle: FocusHandle,
-    theme: ThemeMode,
-    devices: DeviceSnapshot,
-    selected_output_id: Option<String>,
-    selected_input_id: Option<String>,
-    include_mic: bool,
-    format: OutputFormat,
-    active: Option<ActiveRecording>,
-    pending_save: Option<RecordingResult>,
-    last_result: Option<RecordingResult>,
-    copied_to_clipboard: bool,
-    error_message: Option<String>,
-    esc_detector: DoubleEscDetector,
+    store: Entity<RecorderStore>,
     show_output_picker: bool,
     show_input_picker: bool,
+    sys_meter: MeterBallistics,
+    mic_meter: MeterBallistics,
+    last_meter_tick: Option<Instant>,
     last_auto_height: Rc<Cell<Option<f32>>>,
-    _poll_task: Option<Task<()>>,
+    _store_sub: Subscription,
 }
 
 impl RecorderView {
-    pub fn new(cx: &mut Context<Self>) -> Self {
-        let mut view = Self {
+    pub fn new(store: Entity<RecorderStore>, cx: &mut Context<Self>) -> Self {
+        let store_sub = cx.observe(&store, |this, store, cx| {
+            if store.read(cx).is_recording() {
+                this.show_output_picker = false;
+                this.show_input_picker = false;
+            }
+            cx.notify();
+        });
+        Self {
             focus_handle: cx.focus_handle(),
-            theme: ThemeMode::Field,
-            devices: DeviceSnapshot::default(),
-            selected_output_id: None,
-            selected_input_id: None,
-            include_mic: true,
-            format: OutputFormat::Mp3,
-            active: None,
-            pending_save: None,
-            last_result: None,
-            copied_to_clipboard: false,
-            error_message: None,
-            esc_detector: DoubleEscDetector::new(2.0),
+            store,
             show_output_picker: false,
             show_input_picker: false,
+            sys_meter: MeterBallistics::default(),
+            mic_meter: MeterBallistics::default(),
+            last_meter_tick: None,
             last_auto_height: Rc::new(Cell::new(None)),
-            _poll_task: None,
-        };
-        view.refresh_devices_inner();
-        view
-    }
-
-    fn refresh_devices_inner(&mut self) {
-        match enumerate_devices() {
-            Ok(snapshot) => {
-                let output_valid = self
-                    .selected_output_id
-                    .as_ref()
-                    .is_some_and(|id| snapshot.outputs.iter().any(|d| &d.id == id));
-                if !output_valid {
-                    self.selected_output_id = snapshot
-                        .default_output_id
-                        .clone()
-                        .or_else(|| snapshot.outputs.first().map(|d| d.id.clone()));
-                }
-
-                let input_valid = self
-                    .selected_input_id
-                    .as_ref()
-                    .is_some_and(|id| snapshot.inputs.iter().any(|d| &d.id == id));
-                if !input_valid {
-                    self.selected_input_id = snapshot
-                        .default_input_id
-                        .clone()
-                        .or_else(|| snapshot.inputs.first().map(|d| d.id.clone()));
-                }
-
-                self.devices = snapshot;
-                self.error_message = None;
-            }
-            Err(err) => {
-                self.error_message = Some(format!("检测音频设备失败：{err}"));
-            }
-        }
-    }
-
-    fn refresh_devices(&mut self, cx: &mut Context<Self>) {
-        if self.active.is_some() {
-            return;
-        }
-        self.refresh_devices_inner();
-        cx.notify();
-    }
-
-    fn start_recording(&mut self, cx: &mut Context<Self>) {
-        if self.active.is_some() || self.pending_save.is_some() {
-            return;
-        }
-        if self.devices.outputs.is_empty() {
-            self.refresh_devices_inner();
-        }
-        if self.devices.outputs.is_empty() {
-            self.error_message =
-                Some("未检测到可用的系统音频输出设备，无法启动 Loopback 采集。".to_string());
-            cx.notify();
-            return;
-        }
-
-        let temp_path = match next_temp_recording_path(self.format.ext()) {
-            Ok(p) => p,
-            Err(err) => {
-                self.error_message = Some(format!("创建录音暂存文件失败：{err}"));
-                cx.notify();
-                return;
-            }
-        };
-
-        self.show_output_picker = false;
-        self.show_input_picker = false;
-        self.error_message = None;
-        self.copied_to_clipboard = false;
-        self.esc_detector.reset();
-
-        let temp_path_for_cleanup = temp_path.clone();
-        let config = RecordingConfig {
-            output_device_id: self.selected_output_id.clone(),
-            input_device_id: self.selected_input_id.clone(),
-            include_mic: self.include_mic && !self.devices.inputs.is_empty(),
-            format: self.format,
-            output_override: Some(temp_path),
-        };
-
-        match ActiveRecording::start(config) {
-            Ok(recording) => {
-                self.active = Some(recording);
-                let poll_task = cx.spawn(async move |this, cx| {
-                    loop {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(50))
-                            .await;
-                        let should_continue = this
-                            .update(cx, |view, cx| {
-                                let Some(active) = view.active.as_ref() else {
-                                    return false;
-                                };
-                                if active
-                                    .metrics
-                                    .stopped_unexpectedly
-                                    .load(std::sync::atomic::Ordering::Relaxed)
-                                {
-                                    view.stop_recording(cx);
-                                    return false;
-                                }
-                                let _ = view.esc_detector.is_armed(Instant::now());
-                                cx.notify();
-                                true
-                            })
-                            .unwrap_or(false);
-                        if !should_continue {
-                            break;
-                        }
-                    }
-                });
-                self._poll_task = Some(poll_task);
-                cx.notify();
-            }
-            Err(err) => {
-                let _ = std::fs::remove_file(&temp_path_for_cleanup);
-                self.error_message = Some(format!("无法开始录音：{err}"));
-                cx.notify();
-            }
-        }
-    }
-
-    fn stop_recording(&mut self, cx: &mut Context<Self>) {
-        self._poll_task = None;
-        self.esc_detector.reset();
-        let Some(recording) = self.active.take() else {
-            return;
-        };
-        match recording.stop() {
-            Ok(result) => {
-                self.pending_save = Some(result);
-                self.last_result = None;
-                self.copied_to_clipboard = false;
-                self.error_message = None;
-            }
-            Err(err) => {
-                self.error_message = Some(format!("停止录音失败：{err}"));
-            }
-        }
-        cx.notify();
-    }
-
-    fn confirm_save_pending(&mut self, cx: &mut Context<Self>) {
-        let Some(pending) = self.pending_save.as_ref() else {
-            return;
-        };
-        let target_path = match next_output_path(&get_recordings_dir(), pending.format.ext()) {
-            Ok(p) => p,
-            Err(err) => {
-                self.error_message = Some(format!("生成保存路径失败：{err}"));
-                cx.notify();
-                return;
-            }
-        };
-        if let Err(err) = move_file_safe(&pending.path, &target_path) {
-            self.error_message =
-                Some(format!("保存录音文件失败（暂存文件已保留，可重试）：{err}"));
-            cx.notify();
-            return;
-        }
-        let mut saved = self.pending_save.take().expect("pending_save checked");
-        saved.path = target_path;
-        let path_str = saved.path.to_string_lossy().into_owned();
-        cx.write_to_clipboard(ClipboardItem::new_string(path_str));
-        self.copied_to_clipboard = true;
-        self.last_result = Some(saved);
-        self.error_message = None;
-        cx.notify();
-    }
-
-    fn discard_pending(&mut self, cx: &mut Context<Self>) {
-        let Some(pending) = self.pending_save.take() else {
-            return;
-        };
-        if let Err(err) = std::fs::remove_file(&pending.path)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            self.error_message = Some(format!("清理暂存录音文件失败：{err}"));
-        } else {
-            self.error_message = None;
-        }
-        cx.notify();
-    }
-
-    pub fn handle_window_close(&mut self, cx: &mut Context<Self>) {
-        if self.active.is_some() {
-            // 录音进行中关闭窗口时自动落盘保存，避免误关导致数据丢失
-            self.stop_recording(cx);
-            if self.pending_save.is_some() {
-                self.confirm_save_pending(cx);
-            }
-        } else if let Some(pending) = self.pending_save.take() {
-            // 已停录且在待确认状态关闭窗口时清理暂存文件
-            let _ = std::fs::remove_file(&pending.path);
+            _store_sub: store_sub,
         }
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        // 忽略系统按键长按自动连发，防止按住 Esc 击穿双按保护或按住 Enter 保存后立即误开新录音
+        if event.is_held {
+            return;
+        }
         let mods = &event.keystroke.modifiers;
         if mods.control || mods.alt || mods.platform {
             return;
         }
         match event.keystroke.key.as_str() {
             "enter" => {
-                if self.pending_save.is_some() {
-                    self.confirm_save_pending(cx);
-                } else if self.active.is_none() {
-                    self.start_recording(cx);
-                }
+                self.store.update(cx, |store, cx| {
+                    if store.has_pending() {
+                        store.confirm_save_pending(cx);
+                    } else if !store.is_recording() {
+                        store.start_recording(cx);
+                    }
+                });
             }
             "r" => {
-                if self.active.is_none() {
-                    self.refresh_devices(cx);
-                }
+                self.store.update(cx, |store, cx| {
+                    if !store.is_recording() {
+                        store.refresh_devices(cx);
+                    }
+                });
             }
             "escape" => {
-                if self.active.is_some() {
-                    if self.esc_detector.feed_esc(Instant::now()) {
-                        self.stop_recording(cx);
-                    } else {
+                if !self.store.read(cx).is_recording() {
+                    if self.show_output_picker || self.show_input_picker {
+                        self.show_output_picker = false;
+                        self.show_input_picker = false;
                         cx.notify();
                     }
+                    return;
                 }
+                self.store.update(cx, |store, cx| {
+                    if store.is_recording() {
+                        if store.esc_detector.feed_esc(Instant::now()) {
+                            store.stop_recording(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                });
             }
             _ => {}
         }
     }
-
-    fn current_output_name(&self) -> String {
-        self.selected_output_id
-            .as_ref()
-            .and_then(|id| self.devices.outputs.iter().find(|d| &d.id == id))
-            .map(|d| d.name.clone())
-            .unwrap_or_else(|| "未检测到可用扬声器".to_string())
-    }
-
-    fn current_input_name(&self) -> String {
-        if !self.include_mic {
-            return "已关闭（仅系统声）".to_string();
-        }
-        if self.devices.inputs.is_empty() {
-            return "未检测到麦克风".to_string();
-        }
-        self.selected_input_id
-            .as_ref()
-            .and_then(|id| self.devices.inputs.iter().find(|d| &d.id == id))
-            .map(|d| d.name.clone())
-            .unwrap_or_else(|| "默认麦克风".to_string())
-    }
 }
-
-// ============================================================================
-// 主渲染树
-// ============================================================================
 
 impl Render for RecorderView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.theme.palette();
-        let is_recording = self.active.is_some();
-        let has_pending = self.pending_save.is_some();
-        let has_saved = self.last_result.is_some();
-        let now = Instant::now();
-        let esc_remaining = if is_recording {
-            self.esc_detector.remaining_secs(now)
-        } else {
-            None
+        let (
+            theme,
+            is_recording,
+            has_pending,
+            has_saved,
+            format,
+            mic_available,
+            include_mic,
+            meeting_reminder_enabled,
+            copied_to_clipboard,
+            elapsed_secs,
+            live_bytes,
+            sys_level,
+            mic_level,
+            waveform,
+            active_warnings,
+            error_message,
+            pending_save,
+            last_result,
+            esc_remaining,
+            output_name,
+            input_name,
+            outputs,
+            inputs,
+            selected_output_id,
+            selected_input_id,
+            recordings_dir,
+        ) = {
+            let store = self.store.read(cx);
+            let now = Instant::now();
+            let esc_rem = if store.is_recording() {
+                store.esc_detector.remaining_secs(now)
+            } else {
+                None
+            };
+            let (live_bytes, sys_lvl, mic_lvl, wf, warns) =
+                if let Some(active) = store.active.as_ref() {
+                    (
+                        active.metrics.bytes_written.load(Ordering::Relaxed),
+                        active.metrics.sys_level(),
+                        active.metrics.mic_level(),
+                        active.metrics.waveform_snapshot(),
+                        active.metrics.warnings_snapshot(),
+                    )
+                } else if let Some(pending) = store.pending_save.as_ref() {
+                    (
+                        pending.file_size_bytes,
+                        0.0,
+                        0.0,
+                        vec![0.0; WAVEFORM_BARS],
+                        Vec::new(),
+                    )
+                } else {
+                    (0, 0.0, 0.0, vec![0.0; WAVEFORM_BARS], Vec::new())
+                };
+            (
+                store.theme,
+                store.is_recording(),
+                store.has_pending(),
+                store.last_result.is_some(),
+                store.format,
+                !store.devices.inputs.is_empty(),
+                store.include_mic,
+                store.meeting_reminder_enabled,
+                store.copied_to_clipboard,
+                store.current_elapsed_secs(),
+                live_bytes,
+                sys_lvl,
+                mic_lvl,
+                wf,
+                warns,
+                store.error_message.clone(),
+                store.pending_save.clone(),
+                store.last_result.clone(),
+                esc_rem,
+                store.current_output_name(),
+                store.current_input_name(),
+                store.devices.outputs.clone(),
+                store.devices.inputs.clone(),
+                store.selected_output_id.clone(),
+                store.selected_input_id.clone(),
+                store.recordings_dir.clone(),
+            )
         };
 
-        let (elapsed_secs, live_bytes, sys_level, mic_level, waveform, active_warnings) =
-            if let Some(active) = self.active.as_ref() {
-                let frames = active
-                    .metrics
-                    .frames_written
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let elapsed = if frames > 0 {
-                    frames as f64 / CAPTURE_RATE as f64
-                } else {
-                    active.started_at.elapsed().as_secs_f64()
-                };
-                (
-                    elapsed,
-                    active
-                        .metrics
-                        .bytes_written
-                        .load(std::sync::atomic::Ordering::Relaxed),
-                    active.metrics.sys_level(),
-                    active.metrics.mic_level(),
-                    active.metrics.waveform_snapshot(),
-                    active.metrics.warnings_snapshot(),
-                )
-            } else if let Some(pending) = self.pending_save.as_ref() {
-                (
-                    pending.duration_secs,
-                    pending.file_size_bytes,
-                    0.0,
-                    0.0,
-                    vec![0.0; WAVEFORM_BARS],
-                    Vec::new(),
-                )
-            } else {
-                (0.0, 0, 0.0, 0.0, vec![0.0; WAVEFORM_BARS], Vec::new())
-            };
-
-        let recordings_dir = get_recordings_dir();
-        let mic_available = !self.devices.inputs.is_empty();
-        let mic_active = self.include_mic && mic_available;
+        let p = Palette::for_theme(theme);
+        let oled_format = pending_save.as_ref().map(|res| res.format).unwrap_or(format);
+        let mic_active = include_mic && mic_available;
         let last_auto_height = Rc::clone(&self.last_auto_height);
+
+        let now = Instant::now();
+        let dt = self
+            .last_meter_tick
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(0.033);
+        self.last_meter_tick = Some(now);
+        if is_recording {
+            self.sys_meter.update(sys_level, dt);
+            if mic_active {
+                self.mic_meter.update(mic_level, dt);
+            } else {
+                self.mic_meter.reset();
+            }
+        } else {
+            self.sys_meter.reset();
+            self.mic_meter.reset();
+        }
+        let sys_meter = self.sys_meter;
+        let mic_meter = self.mic_meter;
 
         div()
             .id("recorder-root")
@@ -642,32 +566,39 @@ impl Render for RecorderView {
                             .flex()
                             .flex_col()
                             .px_4()
-                            .pt_3()
+                            .pt_3p5()
                             .pb_4()
-                            .gap_3()
-                            // 1. 顶部精密硬件状态条（无重复大标题）
-                            .child(self.render_top_rail(p, is_recording, has_pending, has_saved, cx))
+                            .gap_3p5()
+                            // 1. 顶部精密硬件状态条（含主题切换、刷新与收起到托盘）
+                            .child(self.render_top_rail(
+                                p,
+                                theme,
+                                is_recording,
+                                has_pending,
+                                has_saved,
+                                cx,
+                            ))
                             // 2. 凹陷式 OLED 遥测视窗
                             .child(render_oled_viewport(
                                 p,
                                 is_recording,
                                 has_pending,
-                                self.format,
+                                oled_format,
                                 mic_active,
                                 elapsed_secs,
                                 live_bytes,
-                                sys_level,
-                                mic_level,
+                                sys_meter,
+                                mic_meter,
                                 &waveform,
                             ))
-                            // 3. 双按 Esc 倒计时提示条（仅录音中首次按 Esc 时出现）
+                            // 3. 双按 Esc 倒计时条（仅录音中首次按 Esc 时出现）
                             .when_some(esc_remaining, |el, rem| {
                                 el.child(render_esc_countdown_bar(p, rem))
                             })
                             // 4. 居中物理圆形录音控制台
                             .child(self.render_transport_deck(p, is_recording, has_pending, cx))
                             // 5. 停录后待确认保存面板
-                            .when_some(self.pending_save.as_ref(), |el, pending| {
+                            .when_some(pending_save.as_ref(), |el, pending| {
                                 el.child(self.render_pending_save_panel(p, pending, cx))
                             })
                             // 6. 运行中警告提示
@@ -675,7 +606,7 @@ impl Render for RecorderView {
                                 el.child(render_warning_strip(p, &active_warnings))
                             })
                             // 7. 错误提示
-                            .when_some(self.error_message.as_ref(), |el, msg| {
+                            .when_some(error_message, |el, msg| {
                                 el.child(
                                     div()
                                         .px_3()
@@ -684,21 +615,31 @@ impl Render for RecorderView {
                                         .bg(rgb(p.err_bg))
                                         .border_1()
                                         .border_color(rgba(p.err_border))
-                                        .text_size(px(11.5))
+                                        .text_size(px(12.5))
                                         .text_color(rgb(p.err_fg))
-                                        .child(msg.clone()),
+                                        .child(msg),
                                 )
                             })
                             // 8. 紧凑底部路由矩阵（1px 细线行布局）
                             .child(self.render_routing_matrix(
                                 p,
                                 is_recording,
+                                format,
+                                mic_available,
+                                include_mic,
+                                meeting_reminder_enabled,
+                                &output_name,
+                                &input_name,
+                                &outputs,
+                                &inputs,
+                                selected_output_id.as_deref(),
+                                selected_input_id.as_deref(),
                                 &recordings_dir,
                                 cx,
                             ))
                             // 9. 保存成功结果面板
-                            .when_some(self.last_result.as_ref(), |el, res| {
-                                el.child(self.render_saved_panel(p, res, cx))
+                            .when_some(last_result.as_ref(), |el, res| {
+                                el.child(self.render_saved_panel(p, res, copied_to_clipboard, cx))
                             }),
                     ),
             )
@@ -713,6 +654,7 @@ impl RecorderView {
     fn render_top_rail(
         &self,
         p: Palette,
+        theme: ThemeMode,
         is_recording: bool,
         has_pending: bool,
         has_saved: bool,
@@ -728,9 +670,26 @@ impl RecorderView {
             (p.text_muted, "STBY", "待机")
         };
 
-        let (theme_icon, theme_label) = match self.theme {
+        let (theme_icon, theme_label) = match theme {
             ThemeMode::Field => (ICON_MOON, "DARK"),
             ThemeMode::Obsidian => (ICON_SUN, "FIELD"),
+        };
+
+        let status_dot = div()
+            .w(px(8.0))
+            .h(px(8.0))
+            .rounded_full()
+            .bg(rgb(led_color));
+        let status_dot = if is_recording {
+            status_dot
+                .with_animation(
+                    "top-rec-led-pulse",
+                    recording_pulse_animation(),
+                    |el, alpha| el.opacity(alpha),
+                )
+                .into_any_element()
+        } else {
+            status_dot.into_any_element()
         };
 
         div()
@@ -741,24 +700,17 @@ impl RecorderView {
             .items_center()
             .justify_between()
             .gap_2()
-            // 左侧状态指示灯 + 状态代码与中文标签
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .w(px(7.0))
-                            .h(px(7.0))
-                            .rounded_full()
-                            .bg(rgb(led_color)),
-                    )
+                    .child(status_dot)
                     .child(
                         div()
                             .font_family(FONT_MONO)
                             .font_features(tnum())
-                            .text_size(px(11.0))
+                            .text_size(px(12.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(if is_recording {
                                 rgb(p.accent)
@@ -769,18 +721,17 @@ impl RecorderView {
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(12.0))
                             .text_color(rgb(p.grid_line))
                             .child("/"),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(12.5))
                             .text_color(rgb(p.text_secondary))
                             .child(label),
                     ),
             )
-            // 右侧主题切换 + 刷新设备图标钮
             .child(
                 div()
                     .flex()
@@ -789,26 +740,26 @@ impl RecorderView {
                     .child(
                         div()
                             .id("btn-theme-toggle")
-                            .h(px(24.0))
-                            .px_2()
-                            .rounded(px(4.0))
+                            .h(px(30.0))
+                            .px_2p5()
+                            .rounded(px(5.0))
                             .bg(rgb(p.panel_bg))
                             .border_1()
                             .border_color(rgb(p.grid_line))
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .cursor_pointer()
                             .hover(move |s| s.bg(rgb(p.panel_hover)))
+                            .active(move |s| s.bg(rgb(p.well_bg)))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.theme = this.theme.toggle();
-                                cx.notify();
+                                this.store.update(cx, |s, cx| s.toggle_theme(cx));
                             }))
-                            .child(icon(theme_icon, 12.0, p.text_secondary))
+                            .child(icon(theme_icon, 13.5, p.text_primary))
                             .child(
                                 div()
                                     .font_family(FONT_MONO)
-                                    .text_size(px(10.0))
+                                    .text_size(px(11.0))
                                     .text_color(rgb(p.text_secondary))
                                     .child(theme_label),
                             ),
@@ -816,25 +767,26 @@ impl RecorderView {
                     .child(
                         div()
                             .id("btn-refresh-devices")
-                            .h(px(24.0))
-                            .px_2()
-                            .rounded(px(4.0))
+                            .h(px(30.0))
+                            .px_2p5()
+                            .rounded(px(5.0))
                             .bg(rgb(p.panel_bg))
                             .border_1()
                             .border_color(rgb(p.grid_line))
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .when(!is_recording, |el| {
                                 el.cursor_pointer()
                                     .hover(move |s| s.bg(rgb(p.panel_hover)))
+                                    .active(move |s| s.bg(rgb(p.well_bg)))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_devices(cx);
+                                        this.store.update(cx, |s, cx| s.refresh_devices(cx));
                                     }))
                             })
                             .child(icon(
                                 ICON_REFRESH,
-                                12.0,
+                                13.5,
                                 if is_recording {
                                     p.text_muted
                                 } else {
@@ -844,13 +796,39 @@ impl RecorderView {
                             .child(
                                 div()
                                     .font_family(FONT_MONO)
-                                    .text_size(px(10.0))
+                                    .text_size(px(11.0))
                                     .text_color(if is_recording {
                                         rgb(p.text_muted)
                                     } else {
                                         rgb(p.text_secondary)
                                     })
                                     .child("R"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-hide-to-tray")
+                            .h(px(30.0))
+                            .px_2p5()
+                            .rounded(px(5.0))
+                            .bg(rgb(p.panel_bg))
+                            .border_1()
+                            .border_color(rgb(p.grid_line))
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(p.panel_hover)))
+                            .active(move |s| s.bg(rgb(p.well_bg)))
+                            .on_click(|_, window, _| {
+                                window.remove_window();
+                            })
+                            .child(icon(ICON_TRAY, 13.5, p.text_primary))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(p.text_secondary))
+                                    .child("托盘"),
                             ),
                     ),
             )
@@ -877,7 +855,6 @@ impl RecorderView {
             .items_center()
             .justify_between()
             .gap_2()
-            // 左侧快捷键提示
             .child(
                 div()
                     .flex_1()
@@ -888,7 +865,7 @@ impl RecorderView {
                     .child(keycap(p, left_key))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(12.5))
                             .text_color(rgb(p.text_secondary))
                             .child(left_caption),
                     ),
@@ -897,8 +874,8 @@ impl RecorderView {
             .child(
                 div()
                     .flex_none()
-                    .w(px(68.0))
-                    .h(px(68.0))
+                    .w(px(76.0))
+                    .h(px(76.0))
                     .rounded_full()
                     .bg(rgb(p.well_bg))
                     .border_1()
@@ -913,8 +890,8 @@ impl RecorderView {
                     .child(if is_recording {
                         div()
                             .id("btn-stop-recording")
-                            .w(px(54.0))
-                            .h(px(54.0))
+                            .w(px(60.0))
+                            .h(px(60.0))
                             .rounded_full()
                             .bg(rgb(p.accent))
                             .flex()
@@ -922,20 +899,22 @@ impl RecorderView {
                             .justify_center()
                             .cursor_pointer()
                             .hover(move |s| s.bg(rgb(p.accent_hover)))
-                            .on_click(cx.listener(|this, _, _, cx| this.stop_recording(cx)))
-                            // 居中圆角方块停止芯
+                            .active(move |s| s.bg(rgb(p.accent_active)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.store.update(cx, |s, cx| s.stop_recording(cx));
+                            }))
                             .child(
                                 div()
-                                    .w(px(17.0))
-                                    .h(px(17.0))
+                                    .w(px(18.0))
+                                    .h(px(18.0))
                                     .rounded(px(3.5))
                                     .bg(rgb(0xFAF9F6)),
                             )
                     } else if has_pending {
                         div()
                             .id("btn-start-locked")
-                            .w(px(54.0))
-                            .h(px(54.0))
+                            .w(px(60.0))
+                            .h(px(60.0))
                             .rounded_full()
                             .bg(rgb(p.panel_bg))
                             .border_1()
@@ -945,7 +924,7 @@ impl RecorderView {
                             .justify_center()
                             .child(
                                 div()
-                                    .w(px(14.0))
+                                    .w(px(16.0))
                                     .h(px(3.0))
                                     .rounded_full()
                                     .bg(rgb(p.text_muted)),
@@ -953,8 +932,8 @@ impl RecorderView {
                     } else {
                         div()
                             .id("btn-start-recording")
-                            .w(px(54.0))
-                            .h(px(54.0))
+                            .w(px(60.0))
+                            .h(px(60.0))
                             .rounded_full()
                             .bg(rgb(p.accent))
                             .flex()
@@ -962,18 +941,21 @@ impl RecorderView {
                             .justify_center()
                             .cursor_pointer()
                             .hover(move |s| s.bg(rgb(p.accent_hover)))
-                            .on_click(cx.listener(|this, _, _, cx| this.start_recording(cx)))
-                            // 待机实心圆芯
+                            .active(move |s| s.bg(rgb(p.accent_active)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.store.update(cx, |s, cx| {
+                                    s.start_recording(cx);
+                                });
+                            }))
                             .child(
                                 div()
-                                    .w(px(16.0))
-                                    .h(px(16.0))
+                                    .w(px(18.0))
+                                    .h(px(18.0))
                                     .rounded_full()
                                     .bg(rgb(0xFAF9F6)),
                             )
                     }),
             )
-            // 右侧对称录制态提示
             .child(
                 div()
                     .flex_1()
@@ -983,8 +965,8 @@ impl RecorderView {
                     .gap_1p5()
                     .child(
                         div()
-                            .w(px(6.0))
-                            .h(px(6.0))
+                            .w(px(6.5))
+                            .h(px(6.5))
                             .rounded_full()
                             .bg(if is_recording {
                                 rgb(p.accent)
@@ -996,7 +978,7 @@ impl RecorderView {
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(12.5))
                             .text_color(if is_recording {
                                 rgb(p.accent)
                             } else {
@@ -1041,14 +1023,14 @@ impl RecorderView {
                             .gap_1p5()
                             .child(
                                 div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
+                                    .w(px(7.0))
+                                    .h(px(7.0))
                                     .rounded_full()
                                     .bg(rgb(p.accent)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(13.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(p.text_primary))
                                     .child("录音已完成，是否保存？"),
@@ -1058,7 +1040,8 @@ impl RecorderView {
                         div()
                             .font_family(FONT_MONO)
                             .font_features(tnum())
-                            .text_size(px(10.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(p.accent))
                             .child("PENDING"),
                     ),
@@ -1067,7 +1050,7 @@ impl RecorderView {
                 div()
                     .font_family(FONT_MONO)
                     .font_features(tnum())
-                    .text_size(px(11.0))
+                    .text_size(px(12.0))
                     .text_color(rgb(p.text_secondary))
                     .child(format!(
                         "{} ({:.1}s)  ·  {}  ·  {}",
@@ -1082,15 +1065,15 @@ impl RecorderView {
             })
             .child(
                 div()
-                    .pt_0p5()
+                    .pt_1()
                     .flex()
                     .gap_2()
                     .child(
                         div()
                             .id("btn-confirm-save")
                             .flex_1()
-                            .h(px(32.0))
-                            .px_3()
+                            .h(px(36.0))
+                            .px_3p5()
                             .rounded(px(5.0))
                             .bg(rgb(p.action_bg))
                             .flex()
@@ -1099,11 +1082,14 @@ impl RecorderView {
                             .gap_1p5()
                             .cursor_pointer()
                             .hover(move |s| s.bg(rgb(p.action_hover)))
-                            .on_click(cx.listener(|this, _, _, cx| this.confirm_save_pending(cx)))
-                            .child(icon(ICON_CHECK, 13.0, p.action_fg))
+                            .active(move |s| s.bg(rgb(p.action_active)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.store.update(cx, |s, cx| s.confirm_save_pending(cx));
+                            }))
+                            .child(icon(ICON_CHECK, 14.0, p.action_fg))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(13.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(p.action_fg))
                                     .child("保存录音"),
@@ -1111,16 +1097,16 @@ impl RecorderView {
                             .child(
                                 div()
                                     .font_family(FONT_MONO)
-                                    .text_size(px(9.5))
-                                    .text_color(rgb(p.text_muted))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(p.action_fg_muted))
                                     .child("ENTER"),
                             ),
                     )
                     .child(
                         div()
                             .id("btn-discard-recording")
-                            .h(px(32.0))
-                            .px_3()
+                            .h(px(36.0))
+                            .px_3p5()
                             .rounded(px(5.0))
                             .bg(rgb(p.chassis_bg))
                             .border_1()
@@ -1128,17 +1114,20 @@ impl RecorderView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .gap_1()
+                            .gap_1p5()
                             .cursor_pointer()
                             .hover(move |s| {
                                 s.bg(rgba(p.accent_tint))
                                     .border_color(rgba(p.accent_border))
                             })
-                            .on_click(cx.listener(|this, _, _, cx| this.discard_pending(cx)))
-                            .child(icon(ICON_TRASH, 13.0, p.text_secondary))
+                            .active(move |s| s.bg(rgb(p.well_bg)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.store.update(cx, |s, cx| s.discard_pending(cx));
+                            }))
+                            .child(icon(ICON_TRASH, 14.0, p.text_secondary))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(12.5))
                                     .text_color(rgb(p.text_secondary))
                                     .child("不保存"),
                             ),
@@ -1146,10 +1135,21 @@ impl RecorderView {
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_routing_matrix(
         &self,
         p: Palette,
         is_recording: bool,
+        format: OutputFormat,
+        mic_available: bool,
+        include_mic: bool,
+        meeting_reminder_enabled: bool,
+        output_name: &str,
+        input_name: &str,
+        outputs: &[crate::audio::AudioDeviceInfo],
+        inputs: &[crate::audio::AudioDeviceInfo],
+        selected_output_id: Option<&str>,
+        selected_input_id: Option<&str>,
         recordings_dir: &std::path::Path,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1160,45 +1160,58 @@ impl RecorderView {
             .bg(rgb(p.panel_bg))
             .border_1()
             .border_color(rgb(p.grid_line))
-            // 矩阵微标题栏
-            .child(
-                div()
-                    .px_3()
-                    .py_1p5()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .font_family(FONT_MONO)
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(p.text_secondary))
-                            .child("I/O ROUTING"),
-                    )
-                    .child(
-                        div()
-                            .font_family(FONT_MONO)
-                            .text_size(px(10.0))
-                            .text_color(if is_recording {
-                                rgb(p.accent)
-                            } else {
-                                rgb(p.text_muted)
-                            })
-                            .child(if is_recording {
-                                "LOCKED · 录音中"
-                            } else {
-                                "WASAPI"
-                            }),
-                    ),
-            )
+            // 仅录音锁定时显示精简锁定条，常态直接进入行网格减少视觉噪音
+            .when(is_recording, |el| {
+                el.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(rgb(p.grid_line))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(p.text_secondary))
+                                .child("音频路由与输出设置"),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.accent))
+                                .child("LOCKED"),
+                        ),
+                )
+            })
             // 行 1：系统输出设备
-            .child(self.render_output_row(p, is_recording, cx))
+            .child(self.render_output_row(
+                p,
+                is_recording,
+                output_name,
+                outputs,
+                selected_output_id,
+                cx,
+            ))
             // 行 2：麦克风与硬件拨动开关
-            .child(self.render_input_row(p, is_recording, cx))
+            .child(self.render_input_row(
+                p,
+                is_recording,
+                mic_available,
+                include_mic,
+                input_name,
+                inputs,
+                selected_input_id,
+                cx,
+            ))
             // 行 3：输出格式分段开关
-            .child(self.render_format_row(p, is_recording, cx))
-            // 行 4：保存目录
+            .child(self.render_format_row(p, format, is_recording, cx))
+            // 行 4：会议自动提醒开关
+            .child(self.render_meeting_reminder_row(p, meeting_reminder_enabled, cx))
+            // 行 5：保存目录
             .child(render_save_dir_row(p, recordings_dir))
     }
 
@@ -1206,14 +1219,14 @@ impl RecorderView {
         &self,
         p: Palette,
         is_recording: bool,
+        current_name: &str,
+        outputs: &[crate::audio::AudioDeviceInfo],
+        selected_id: Option<&str>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let can_expand = !is_recording && self.devices.outputs.len() > 1;
-        let current_name = self.current_output_name();
+        let can_expand = !is_recording && outputs.len() > 1;
 
         div()
-            .border_t_1()
-            .border_color(rgb(p.grid_line))
             .flex()
             .flex_col()
             .child(
@@ -1226,15 +1239,15 @@ impl RecorderView {
                     .gap_2p5()
                     .child(
                         div()
-                            .w(px(74.0))
+                            .w(px(84.0))
                             .flex_none()
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .child(icon(ICON_SPEAKER, 13.0, p.text_secondary))
+                            .child(icon(ICON_SPEAKER, 14.0, p.text_secondary))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(12.5))
                                     .text_color(rgb(p.text_secondary))
                                     .child("系统输出"),
                             ),
@@ -1244,9 +1257,9 @@ impl RecorderView {
                             .id("btn-output-picker")
                             .flex_1()
                             .min_w_0()
-                            .h(px(26.0))
-                            .px_2()
-                            .rounded(px(4.0))
+                            .h(px(30.0))
+                            .px_2p5()
+                            .rounded(px(5.0))
                             .bg(rgb(p.chassis_bg))
                             .border_1()
                             .border_color(if self.show_output_picker && can_expand {
@@ -1261,6 +1274,7 @@ impl RecorderView {
                             .when(can_expand, |el| {
                                 el.cursor_pointer()
                                     .hover(move |s| s.border_color(rgb(p.text_secondary)))
+                                    .active(move |s| s.bg(rgb(p.panel_hover)))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_output_picker = !this.show_output_picker;
                                         this.show_input_picker = false;
@@ -1273,13 +1287,13 @@ impl RecorderView {
                                     .min_w_0()
                                     .overflow_hidden()
                                     .truncate()
-                                    .text_size(px(11.5))
+                                    .text_size(px(12.5))
                                     .text_color(if is_recording {
                                         rgb(p.text_secondary)
                                     } else {
                                         rgb(p.text_primary)
                                     })
-                                    .child(current_name),
+                                    .child(current_name.to_string()),
                             )
                             .when(can_expand, |el| {
                                 el.child(icon(
@@ -1288,27 +1302,31 @@ impl RecorderView {
                                     } else {
                                         ICON_CHEVRON_DOWN
                                     },
-                                    12.0,
+                                    13.0,
                                     p.text_secondary,
                                 ))
                             }),
                     ),
             )
             .when(self.show_output_picker && can_expand, |el| {
-                el.child(self.render_device_list(p, &self.devices.outputs, true, cx))
+                el.child(self.render_device_list(p, outputs, selected_id, true, cx))
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_input_row(
         &self,
         p: Palette,
         is_recording: bool,
+        has_inputs: bool,
+        include_mic: bool,
+        current_name: &str,
+        inputs: &[crate::audio::AudioDeviceInfo],
+        selected_id: Option<&str>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let has_inputs = !self.devices.inputs.is_empty();
-        let mic_on = self.include_mic && has_inputs;
-        let can_expand = !is_recording && mic_on && self.devices.inputs.len() > 1;
-        let current_name = self.current_input_name();
+        let mic_on = include_mic && has_inputs;
+        let can_expand = !is_recording && mic_on && inputs.len() > 1;
 
         div()
             .border_t_1()
@@ -1325,14 +1343,14 @@ impl RecorderView {
                     .gap_2p5()
                     .child(
                         div()
-                            .w(px(74.0))
+                            .w(px(84.0))
                             .flex_none()
                             .flex()
                             .items_center()
                             .gap_1p5()
                             .child(icon(
                                 if mic_on { ICON_MIC } else { ICON_MIC_OFF },
-                                13.0,
+                                14.0,
                                 if mic_on {
                                     p.text_primary
                                 } else {
@@ -1341,7 +1359,7 @@ impl RecorderView {
                             ))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(12.5))
                                     .text_color(rgb(p.text_secondary))
                                     .child("麦克风"),
                             ),
@@ -1358,9 +1376,9 @@ impl RecorderView {
                                     .id("btn-input-picker")
                                     .flex_1()
                                     .min_w_0()
-                                    .h(px(26.0))
-                                    .px_2()
-                                    .rounded(px(4.0))
+                                    .h(px(30.0))
+                                    .px_2p5()
+                                    .rounded(px(5.0))
                                     .bg(rgb(p.chassis_bg))
                                     .border_1()
                                     .border_color(if self.show_input_picker && can_expand {
@@ -1375,6 +1393,7 @@ impl RecorderView {
                                     .when(can_expand, |el| {
                                         el.cursor_pointer()
                                             .hover(move |s| s.border_color(rgb(p.text_secondary)))
+                                            .active(move |s| s.bg(rgb(p.panel_hover)))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.show_input_picker = !this.show_input_picker;
                                                 this.show_output_picker = false;
@@ -1387,13 +1406,13 @@ impl RecorderView {
                                             .min_w_0()
                                             .overflow_hidden()
                                             .truncate()
-                                            .text_size(px(11.5))
+                                            .text_size(px(12.5))
                                             .text_color(if mic_on && !is_recording {
                                                 rgb(p.text_primary)
                                             } else {
                                                 rgb(p.text_muted)
                                             })
-                                            .child(current_name),
+                                            .child(current_name.to_string()),
                                     )
                                     .when(can_expand, |el| {
                                         el.child(icon(
@@ -1402,58 +1421,32 @@ impl RecorderView {
                                             } else {
                                                 ICON_CHEVRON_DOWN
                                             },
-                                            12.0,
+                                            13.0,
                                             p.text_secondary,
                                         ))
                                     }),
                             )
-                            // 硬件拨动式麦克风开关
-                            .child(
-                                div()
-                                    .id("btn-toggle-mic")
-                                    .flex_none()
-                                    .w(px(30.0))
-                                    .h(px(16.0))
-                                    .px(px(2.0))
-                                    .rounded_full()
-                                    .bg(if mic_on {
-                                        rgb(p.toggle_on)
-                                    } else {
-                                        rgb(p.toggle_off)
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .when(mic_on, |el| el.justify_end())
-                                    .when(!mic_on, |el| el.justify_start())
-                                    .when(!is_recording && has_inputs, |el| {
-                                        el.cursor_pointer().on_click(cx.listener(
-                                            |this, _, _, cx| {
-                                                this.include_mic = !this.include_mic;
-                                                if !this.include_mic {
-                                                    this.show_input_picker = false;
-                                                }
-                                                cx.notify();
-                                            },
-                                        ))
-                                    })
-                                    .child(
-                                        div()
-                                            .w(px(12.0))
-                                            .h(px(12.0))
-                                            .rounded_full()
-                                            .bg(rgb(p.toggle_thumb)),
-                                    ),
-                            ),
+                            .child(hardware_toggle(
+                                p,
+                                "btn-toggle-mic",
+                                mic_on,
+                                !is_recording && has_inputs,
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_input_picker = false;
+                                    this.store.update(cx, |s, cx| s.toggle_include_mic(cx));
+                                }),
+                            )),
                     ),
             )
             .when(self.show_input_picker && can_expand, |el| {
-                el.child(self.render_device_list(p, &self.devices.inputs, false, cx))
+                el.child(self.render_device_list(p, inputs, selected_id, false, cx))
             })
     }
 
     fn render_format_row(
         &self,
         p: Palette,
+        format: OutputFormat,
         is_recording: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1468,11 +1461,18 @@ impl RecorderView {
             .gap_2p5()
             .child(
                 div()
-                    .w(px(74.0))
+                    .w(px(84.0))
                     .flex_none()
-                    .text_size(px(11.5))
-                    .text_color(rgb(p.text_secondary))
-                    .child("输出格式"),
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(icon(ICON_SLIDERS, 14.0, p.text_secondary))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(rgb(p.text_secondary))
+                            .child("输出格式"),
+                    ),
             )
             .child(
                 div()
@@ -1487,26 +1487,99 @@ impl RecorderView {
                         p,
                         "fmt-mp3",
                         "MP3 · 48K",
-                        self.format == OutputFormat::Mp3,
+                        format == OutputFormat::Mp3,
                         is_recording,
                         cx.listener(|this, _, _, cx| {
-                            if this.active.is_none() {
-                                this.format = OutputFormat::Mp3;
-                                cx.notify();
-                            }
+                            this.store
+                                .update(cx, |s, cx| s.set_format(OutputFormat::Mp3, cx));
                         }),
                     ))
                     .child(format_segment(
                         p,
                         "fmt-wav",
                         "WAV · 16K",
-                        self.format == OutputFormat::Wav,
+                        format == OutputFormat::Wav,
                         is_recording,
                         cx.listener(|this, _, _, cx| {
-                            if this.active.is_none() {
-                                this.format = OutputFormat::Wav;
-                                cx.notify();
-                            }
+                            this.store
+                                .update(cx, |s, cx| s.set_format(OutputFormat::Wav, cx));
+                        }),
+                    )),
+            )
+    }
+
+    fn render_meeting_reminder_row(
+        &self,
+        p: Palette,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .border_t_1()
+            .border_color(rgb(p.grid_line))
+            .px_3()
+            .py_2()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2p5()
+            .child(
+                div()
+                    .w(px(84.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(icon(
+                        if enabled { ICON_BELL } else { ICON_BELL_OFF },
+                        14.0,
+                        if enabled {
+                            p.text_primary
+                        } else {
+                            p.text_muted
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(rgb(p.text_secondary))
+                            .child("会议提醒"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .text_color(if enabled {
+                                rgb(p.text_secondary)
+                            } else {
+                                rgb(p.text_muted)
+                            })
+                            .child(if enabled {
+                                "Zoom / Teams / 腾讯会议自动弹窗"
+                            } else {
+                                "已暂停自动检测会议"
+                            }),
+                    )
+                    .child(hardware_toggle(
+                        p,
+                        "btn-toggle-meeting-reminder",
+                        enabled,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.store
+                                .update(cx, |s, cx| s.toggle_meeting_reminder(cx));
                         }),
                     )),
             )
@@ -1516,15 +1589,10 @@ impl RecorderView {
         &self,
         p: Palette,
         list: &[crate::audio::AudioDeviceInfo],
+        selected_id: Option<&str>,
         is_output: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let selected_id = if is_output {
-            self.selected_output_id.as_deref()
-        } else {
-            self.selected_input_id.as_deref()
-        };
-
         div()
             .border_t_1()
             .border_color(rgb(p.grid_line))
@@ -1543,8 +1611,8 @@ impl RecorderView {
                         if is_output { "out" } else { "in" },
                         idx
                     )))
-                    .px_2()
-                    .py_1()
+                    .px_2p5()
+                    .py_1p5()
                     .rounded(px(4.0))
                     .cursor_pointer()
                     .bg(if is_selected {
@@ -1553,16 +1621,23 @@ impl RecorderView {
                         rgb(p.chassis_bg)
                     })
                     .hover(move |s| s.bg(rgb(p.panel_hover)))
+                    .active(move |s| s.bg(rgb(p.well_bg)))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        let id_clone = dev_id.clone();
+                        this.store.update(cx, |s, cx| {
+                            if is_output {
+                                s.select_output(id_clone, cx);
+                            } else {
+                                s.select_input(id_clone, cx);
+                            }
+                        });
                         if is_output {
-                            this.selected_output_id = Some(dev_id.clone());
                             this.show_output_picker = false;
                         } else {
-                            this.selected_input_id = Some(dev_id.clone());
                             this.show_input_picker = false;
                         }
                         cx.notify();
@@ -1575,9 +1650,9 @@ impl RecorderView {
                             .items_center()
                             .gap_1p5()
                             .child(if is_selected {
-                                icon(ICON_CHECK, 11.5, p.accent).into_any_element()
+                                icon(ICON_CHECK, 12.5, p.accent).into_any_element()
                             } else {
-                                div().w(px(11.5)).h(px(11.5)).flex_none().into_any_element()
+                                div().w(px(12.5)).h(px(12.5)).flex_none().into_any_element()
                             })
                             .child(
                                 div()
@@ -1585,7 +1660,7 @@ impl RecorderView {
                                     .min_w_0()
                                     .overflow_hidden()
                                     .truncate()
-                                    .text_size(px(11.5))
+                                    .text_size(px(12.5))
                                     .font_weight(if is_selected {
                                         FontWeight::SEMIBOLD
                                     } else {
@@ -1600,7 +1675,7 @@ impl RecorderView {
                             div()
                                 .flex_none()
                                 .font_family(FONT_MONO)
-                                .text_size(px(9.5))
+                                .text_size(px(10.5))
                                 .text_color(rgb(p.text_muted))
                                 .child("DEF"),
                         )
@@ -1612,6 +1687,7 @@ impl RecorderView {
         &self,
         p: Palette,
         res: &RecordingResult,
+        copied_to_clipboard: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let file_name = res
@@ -1621,7 +1697,6 @@ impl RecorderView {
             .unwrap_or("recording")
             .to_string();
         let path_for_explore = res.path.clone();
-        let path_for_copy = res.path.to_string_lossy().into_owned();
 
         div()
             .flex()
@@ -1645,7 +1720,7 @@ impl RecorderView {
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .child(icon(ICON_CHECK, 13.0, p.text_primary))
+                            .child(icon(ICON_CHECK, 14.0, p.text_primary))
                             .child(
                                 div()
                                     .flex_1()
@@ -1654,7 +1729,7 @@ impl RecorderView {
                                     .truncate()
                                     .font_family(FONT_MONO)
                                     .font_features(tnum())
-                                    .text_size(px(12.0))
+                                    .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(p.text_primary))
                                     .child(file_name),
@@ -1663,10 +1738,9 @@ impl RecorderView {
                     .child(
                         div()
                             .flex_none()
-                            .font_family(FONT_MONO)
-                            .text_size(px(10.0))
+                            .text_size(px(12.0))
                             .text_color(rgb(p.text_secondary))
-                            .child(if self.copied_to_clipboard {
+                            .child(if copied_to_clipboard {
                                 "路径已复制"
                             } else {
                                 "已保存"
@@ -1677,7 +1751,7 @@ impl RecorderView {
                 div()
                     .font_family(FONT_MONO)
                     .font_features(tnum())
-                    .text_size(px(11.0))
+                    .text_size(px(12.0))
                     .text_color(rgb(p.text_secondary))
                     .child(format!(
                         "{} ({:.1}s)  ·  {}  ·  {}",
@@ -1692,16 +1766,16 @@ impl RecorderView {
             })
             .child(
                 div()
-                    .pt_0p5()
+                    .pt_1()
                     .flex()
                     .gap_2()
                     .child(
                         div()
                             .id("btn-reveal-file")
                             .flex_1()
-                            .h(px(30.0))
-                            .px_2p5()
-                            .rounded(px(4.0))
+                            .h(px(36.0))
+                            .px_3()
+                            .rounded(px(5.0))
                             .bg(rgb(p.chassis_bg))
                             .border_1()
                             .border_color(rgb(p.grid_line))
@@ -1711,13 +1785,14 @@ impl RecorderView {
                             .gap_1p5()
                             .cursor_pointer()
                             .hover(move |s| s.bg(rgb(p.panel_hover)))
+                            .active(move |s| s.bg(rgb(p.well_bg)))
                             .on_click(move |_, _, _| {
                                 let _ = open_and_select_file(&path_for_explore);
                             })
-                            .child(icon(ICON_FOLDER, 12.5, p.text_primary))
+                            .child(icon(ICON_FOLDER, 13.5, p.text_primary))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(12.5))
                                     .text_color(rgb(p.text_primary))
                                     .child("打开所在目录并选中"),
                             ),
@@ -1725,37 +1800,34 @@ impl RecorderView {
                     .child(
                         div()
                             .id("btn-copy-path")
-                            .h(px(30.0))
-                            .px_3()
-                            .rounded(px(4.0))
+                            .h(px(36.0))
+                            .px_3p5()
+                            .rounded(px(5.0))
                             .bg(rgb(p.chassis_bg))
                             .border_1()
                             .border_color(rgb(p.grid_line))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .gap_1()
+                            .gap_1p5()
                             .cursor_pointer()
                             .hover(move |s| s.bg(rgb(p.panel_hover)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    path_for_copy.clone(),
-                                ));
-                                this.copied_to_clipboard = true;
-                                cx.notify();
+                            .active(move |s| s.bg(rgb(p.well_bg)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.store.update(cx, |s, cx| s.copy_saved_path(cx));
                             }))
                             .child(icon(
-                                if self.copied_to_clipboard {
+                                if copied_to_clipboard {
                                     ICON_CHECK
                                 } else {
                                     ICON_COPY
                                 },
-                                12.5,
+                                13.5,
                                 p.text_primary,
                             ))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(12.5))
                                     .text_color(rgb(p.text_primary))
                                     .child("复制路径"),
                             ),
@@ -1777,8 +1849,8 @@ fn render_oled_viewport(
     mic_active: bool,
     elapsed_secs: f64,
     live_bytes: u64,
-    sys_level: f32,
-    mic_level: f32,
+    sys_meter: MeterBallistics,
+    mic_meter: MeterBallistics,
     waveform: &[f32],
 ) -> impl IntoElement {
     let right_readout = if is_recording {
@@ -1789,6 +1861,29 @@ fn render_oled_viewport(
         "SYS + MIC".to_string()
     } else {
         "SYS ONLY".to_string()
+    };
+
+    let oled_dot = div()
+        .w(px(6.0))
+        .h(px(6.0))
+        .rounded_full()
+        .bg(if is_recording {
+            rgb(OLED_ACCENT)
+        } else if has_pending {
+            rgb(OLED_SEG_AMBER)
+        } else {
+            rgb(OLED_SEG_OFF)
+        });
+    let oled_dot = if is_recording {
+        oled_dot
+            .with_animation(
+                "oled-rec-led-pulse",
+                recording_pulse_animation(),
+                |el, alpha| el.opacity(alpha),
+            )
+            .into_any_element()
+    } else {
+        oled_dot.into_any_element()
     };
 
     div()
@@ -1804,7 +1899,6 @@ fn render_oled_viewport(
         .flex()
         .flex_col()
         .gap_2p5()
-        // OLED 顶部微读数栏
         .child(
             div()
                 .flex()
@@ -1815,24 +1909,12 @@ fn render_oled_viewport(
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .child(
-                            div()
-                                .w(px(5.0))
-                                .h(px(5.0))
-                                .rounded_full()
-                                .bg(if is_recording {
-                                    rgb(OLED_ACCENT)
-                                } else if has_pending {
-                                    rgb(OLED_SEG_AMBER)
-                                } else {
-                                    rgb(OLED_SEG_OFF)
-                                }),
-                        )
+                        .child(oled_dot)
                         .child(
                             div()
                                 .font_family(FONT_MONO)
                                 .font_features(tnum())
-                                .text_size(px(10.0))
+                                .text_size(px(11.0))
                                 .text_color(rgb(OLED_TEXT_MUTED))
                                 .child(format_code(format)),
                         ),
@@ -1841,7 +1923,7 @@ fn render_oled_viewport(
                     div()
                         .font_family(FONT_MONO)
                         .font_features(tnum())
-                        .text_size(px(10.0))
+                        .text_size(px(11.0))
                         .text_color(if is_recording {
                             rgb(OLED_TEXT_BRIGHT)
                         } else {
@@ -1850,7 +1932,6 @@ fn render_oled_viewport(
                         .child(right_readout),
                 ),
         )
-        // 主时间码（等宽 + tnum 防抖动）
         .child(
             div()
                 .py_0p5()
@@ -1860,7 +1941,7 @@ fn render_oled_viewport(
                     div()
                         .font_family(FONT_MONO)
                         .font_features(tnum())
-                        .text_size(px(40.0))
+                        .text_size(px(42.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if is_recording {
                             rgb(OLED_TEXT_BRIGHT)
@@ -1870,9 +1951,7 @@ fn render_oled_viewport(
                         .child(format_hms(elapsed_secs)),
                 ),
         )
-        // 48 柱镜像对称声波 + 1px 中轴基线
         .child(render_oled_waveform(waveform, is_recording))
-        // 双路 24 段式 LED 电平表
         .child(
             div()
                 .pt_2()
@@ -1880,11 +1959,15 @@ fn render_oled_viewport(
                 .border_color(rgb(OLED_HAIRLINE))
                 .flex()
                 .flex_col()
-                .gap_1p5()
-                .child(render_led_meter_row("SYS", sys_level, is_recording, true))
+                .gap_2()
+                .child(render_led_meter_row("SYS", sys_meter, is_recording, true))
                 .child(render_led_meter_row(
                     "MIC",
-                    if mic_active { mic_level } else { 0.0 },
+                    if mic_active {
+                        mic_meter
+                    } else {
+                        MeterBallistics::default()
+                    },
                     is_recording && mic_active,
                     mic_active,
                 )),
@@ -1894,21 +1977,19 @@ fn render_oled_viewport(
 fn render_oled_waveform(bars: &[f32], is_recording: bool) -> impl IntoElement {
     div()
         .relative()
-        .h(px(46.0))
+        .h(px(50.0))
         .w_full()
         .flex()
         .items_center()
-        // 极细 1px 刻度基线
         .child(
             div()
                 .absolute()
                 .left_0()
                 .right_0()
-                .top(px(22.5))
+                .top(px(24.5))
                 .h(px(1.0))
                 .bg(rgb(OLED_HAIRLINE)),
         )
-        // 48 柱居中对称声波
         .child(
             div()
                 .size_full()
@@ -1919,7 +2000,7 @@ fn render_oled_waveform(bars: &[f32], is_recording: bool) -> impl IntoElement {
                 .children(bars.iter().map(|&amp| {
                     let clamped = amp.clamp(0.0, 1.0);
                     let height = if is_recording {
-                        3.0 + clamped * 39.0
+                        3.0 + clamped * 43.0
                     } else {
                         3.0
                     };
@@ -1941,16 +2022,22 @@ fn render_oled_waveform(bars: &[f32], is_recording: bool) -> impl IntoElement {
 
 fn render_led_meter_row(
     tag: &'static str,
-    level: f32,
+    meter: MeterBallistics,
     active: bool,
     enabled: bool,
 ) -> impl IntoElement {
-    let clamped = level.clamp(0.0, 1.0);
+    let clamped = meter.display.clamp(0.0, 1.0);
+    let peak = meter.peak.clamp(0.0, 1.0);
     let pct = (clamped * 100.0).round() as u32;
     let lit_count = if active && clamped > 0.01 {
         ((clamped * METER_SEGMENTS as f32).ceil() as usize).clamp(1, METER_SEGMENTS)
     } else {
         0
+    };
+    let peak_idx = if active && peak > 0.04 {
+        Some(((peak * METER_SEGMENTS as f32).ceil() as usize).clamp(1, METER_SEGMENTS) - 1)
+    } else {
+        None
     };
 
     let readout = if !enabled {
@@ -1967,10 +2054,10 @@ fn render_led_meter_row(
         .gap_2()
         .child(
             div()
-                .w(px(28.0))
+                .w(px(32.0))
                 .flex_none()
                 .font_family(FONT_MONO)
-                .text_size(px(10.0))
+                .text_size(px(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if active {
                     rgb(OLED_TEXT_BRIGHT)
@@ -1986,7 +2073,8 @@ fn render_led_meter_row(
                 .items_center()
                 .gap(px(2.0))
                 .children((0..METER_SEGMENTS).map(|idx| {
-                    let is_lit = idx < lit_count;
+                    let is_peak_hold = peak_idx == Some(idx) && idx >= lit_count;
+                    let is_lit = idx < lit_count || is_peak_hold;
                     let ratio = (idx + 1) as f32 / METER_SEGMENTS as f32;
                     let color = if !is_lit {
                         OLED_SEG_OFF
@@ -1994,25 +2082,27 @@ fn render_led_meter_row(
                         OLED_ACCENT
                     } else if ratio > 0.80 {
                         OLED_SEG_AMBER
+                    } else if is_peak_hold {
+                        OLED_TEXT_BRIGHT
                     } else {
                         OLED_SEG_NOMINAL
                     };
                     div()
                         .flex_1()
-                        .h(px(7.0))
+                        .h(px(8.0))
                         .rounded(px(1.0))
                         .bg(rgb(color))
                 })),
         )
         .child(
             div()
-                .w(px(30.0))
+                .w(px(34.0))
                 .flex_none()
                 .flex()
                 .justify_end()
                 .font_family(FONT_MONO)
                 .font_features(tnum())
-                .text_size(px(10.0))
+                .text_size(px(11.0))
                 .text_color(if active && pct > 95 {
                     rgb(OLED_ACCENT)
                 } else if active {
@@ -2024,39 +2114,103 @@ fn render_led_meter_row(
         )
 }
 
-fn render_esc_countdown_bar(p: Palette, remaining_secs: f32) -> impl IntoElement {
+fn hardware_toggle(
+    p: Palette,
+    id: &'static str,
+    on: bool,
+    interactive: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let track_off = rgb(p.toggle_off);
+    let track_on = rgb(p.toggle_on);
+    let thumb_color = rgb(p.toggle_thumb);
+    let spring_id = SharedString::from(format!("{id}-spring"));
+
     div()
-        .px_3()
-        .py_1p5()
+        .id(id)
+        .flex_none()
+        .w(px(36.0))
+        .h(px(20.0))
+        .rounded_full()
+        .when(interactive, |el| {
+            el.cursor_pointer()
+                .hover(move |s| s.opacity(0.88))
+                .active(move |s| s.opacity(0.75))
+                .on_click(on_click)
+        })
+        .child(
+            div()
+                .size_full()
+                .px(px(3.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .with_spring(
+                    spring_id,
+                    SpringAnimation::new(SpringConfig::new(560.0, 38.0, 1.0)).to(on),
+                    move |el, phase| {
+                        let offset = phase.interpolate_clamped(0.0_f32, 16.0_f32);
+                        let bg = phase.interpolate_clamped(track_off, track_on);
+                        el.bg(bg).child(
+                            div()
+                                .ml(px(offset))
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .rounded_full()
+                                .bg(thumb_color),
+                        )
+                    },
+                ),
+        )
+}
+
+fn render_esc_countdown_bar(p: Palette, remaining_secs: f32) -> impl IntoElement {
+    let ratio = (remaining_secs / ESC_DOUBLE_PRESS_WINDOW_SECS).clamp(0.0, 1.0);
+    div()
         .rounded(px(5.0))
+        .overflow_hidden()
         .bg(rgba(p.accent_tint))
         .border_1()
         .border_color(rgba(p.accent_border))
         .flex()
-        .items_center()
-        .justify_between()
-        .gap_2()
+        .flex_col()
         .child(
             div()
+                .px_3()
+                .py_1p5()
                 .flex()
                 .items_center()
-                .gap_1p5()
-                .child(keycap(p, "ESC"))
+                .justify_between()
+                .gap_2()
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .text_color(rgb(p.text_primary))
-                        .child("再按一次 Esc 停止录音"),
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(keycap(p, "ESC"))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(rgb(p.text_primary))
+                                .child("再按一次 Esc 停止录音"),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .font_features(tnum())
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(p.accent))
+                        .child(format!("{remaining_secs:.1}s")),
                 ),
         )
         .child(
             div()
-                .font_family(FONT_MONO)
-                .font_features(tnum())
-                .text_size(px(11.5))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(p.accent))
-                .child(format!("{remaining_secs:.1}s")),
+                .w_full()
+                .h(px(2.5))
+                .bg(rgb(p.panel_bg))
+                .child(div().h_full().w(gpui::relative(ratio)).bg(rgb(p.accent))),
         )
 }
 
@@ -2073,11 +2227,18 @@ fn render_save_dir_row(p: Palette, recordings_dir: &std::path::Path) -> impl Int
         .gap_2p5()
         .child(
             div()
-                .w(px(74.0))
+                .w(px(84.0))
                 .flex_none()
-                .text_size(px(11.5))
-                .text_color(rgb(p.text_secondary))
-                .child("保存目录"),
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(icon(ICON_FOLDER, 14.0, p.text_secondary))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(rgb(p.text_secondary))
+                        .child("保存目录"),
+                ),
         )
         .child(
             div()
@@ -2094,7 +2255,7 @@ fn render_save_dir_row(p: Palette, recordings_dir: &std::path::Path) -> impl Int
                         .overflow_hidden()
                         .truncate()
                         .font_family(FONT_MONO)
-                        .text_size(px(10.5))
+                        .text_size(px(11.5))
                         .text_color(rgb(p.text_muted))
                         .child(recordings_dir.to_string_lossy().into_owned()),
                 )
@@ -2102,24 +2263,25 @@ fn render_save_dir_row(p: Palette, recordings_dir: &std::path::Path) -> impl Int
                     div()
                         .id("btn-open-folder")
                         .flex_none()
-                        .h(px(24.0))
-                        .px_2()
-                        .rounded(px(4.0))
+                        .h(px(30.0))
+                        .px_2p5()
+                        .rounded(px(5.0))
                         .bg(rgb(p.chassis_bg))
                         .border_1()
                         .border_color(rgb(p.grid_line))
                         .flex()
                         .items_center()
-                        .gap_1()
+                        .gap_1p5()
                         .cursor_pointer()
                         .hover(move |s| s.bg(rgb(p.panel_hover)))
+                        .active(move |s| s.bg(rgb(p.well_bg)))
                         .on_click(move |_, _, _| {
                             let _ = open_folder(&dir_to_open);
                         })
-                        .child(icon(ICON_FOLDER, 12.0, p.text_primary))
+                        .child(icon(ICON_EXTERNAL, 12.5, p.text_primary))
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(12.0))
                                 .text_color(rgb(p.text_primary))
                                 .child("打开"),
                         ),
@@ -2137,9 +2299,9 @@ fn format_segment(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .px_2p5()
-        .py_1()
-        .rounded(px(3.5))
+        .px_3()
+        .py_1p5()
+        .rounded(px(4.0))
         .bg(if selected {
             rgb(p.action_bg)
         } else {
@@ -2147,7 +2309,7 @@ fn format_segment(
         })
         .font_family(FONT_MONO)
         .font_features(tnum())
-        .text_size(px(10.5))
+        .text_size(px(11.5))
         .font_weight(if selected {
             FontWeight::SEMIBOLD
         } else {
@@ -2158,21 +2320,38 @@ fn format_segment(
         } else {
             rgb(p.text_secondary)
         })
-        .when(!locked, |el| el.cursor_pointer().on_click(on_click))
+        .when(!locked, |el| {
+            el.cursor_pointer()
+                .hover(move |s| {
+                    if selected {
+                        s.bg(rgb(p.action_hover))
+                    } else {
+                        s.bg(rgb(p.panel_hover))
+                    }
+                })
+                .active(move |s| {
+                    if selected {
+                        s.bg(rgb(p.action_active))
+                    } else {
+                        s.bg(rgb(p.well_bg))
+                    }
+                })
+                .on_click(on_click)
+        })
         .child(label)
 }
 
 fn keycap(p: Palette, label: &'static str) -> impl IntoElement {
     div()
         .px_1p5()
-        .py(px(1.5))
-        .rounded(px(3.5))
+        .py(px(2.0))
+        .rounded(px(4.0))
         .bg(rgb(p.keycap_bg))
         .border_1()
         .border_color(rgb(p.keycap_border))
         .font_family(FONT_MONO)
         .font_features(tnum())
-        .text_size(px(9.5))
+        .text_size(px(10.5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(p.text_primary))
         .child(label)
@@ -2191,13 +2370,13 @@ fn render_warning_strip(p: Palette, warnings: &[String]) -> impl IntoElement {
         .gap_1()
         .children(warnings.iter().map(|w| {
             div()
-                .text_size(px(11.5))
+                .text_size(px(12.5))
                 .text_color(rgb(p.warn_fg))
                 .child(format!("提示：{w}"))
         }))
 }
 
-fn format_code(fmt: OutputFormat) -> &'static str {
+pub(crate) fn format_code(fmt: OutputFormat) -> &'static str {
     match fmt {
         OutputFormat::Mp3 => "MP3 · 48K",
         OutputFormat::Wav => "WAV · 16K",
@@ -2304,8 +2483,33 @@ mod tests {
 
         assert_eq!(ThemeMode::Field.toggle(), ThemeMode::Obsidian);
         assert_eq!(ThemeMode::Obsidian.toggle(), ThemeMode::Field);
-        assert_eq!(ThemeMode::Field.palette().chassis_bg, 0xECEBE6);
-        assert_eq!(ThemeMode::Obsidian.palette().chassis_bg, 0x16171A);
-        assert_eq!(ThemeMode::Field.palette().accent, 0xFF4D00);
+        assert_eq!(Palette::for_theme(ThemeMode::Field).chassis_bg, 0xECEBE6);
+        assert_eq!(Palette::for_theme(ThemeMode::Obsidian).chassis_bg, 0x16171A);
+        assert_eq!(Palette::for_theme(ThemeMode::Field).accent, 0xFF4D00);
+    }
+
+    #[test]
+    fn test_meter_ballistics_fast_attack_slow_release_and_peak_hold() {
+        let mut m = MeterBallistics::default();
+        // 快起：50ms 内应快速逼近峰值并锁住 peak
+        m.update(0.9, 0.05);
+        assert!(m.display > 0.75);
+        assert!((m.peak - m.display).abs() < 1e-5);
+
+        let held_peak = m.peak;
+        // 信号瞬间回落 0.0，100ms 后显示值缓慢下降，但 peak 处于 650ms 保持期内不动
+        m.update(0.0, 0.1);
+        assert!(m.display < held_peak && m.display > 0.4);
+        assert!((m.peak - held_peak).abs() < 1e-5);
+
+        // 超过保持期后 peak 开始回落
+        for _ in 0..8 {
+            m.update(0.0, 0.1);
+        }
+        assert!(m.peak < held_peak);
+
+        m.reset();
+        assert_eq!(m.display, 0.0);
+        assert_eq!(m.peak, 0.0);
     }
 }

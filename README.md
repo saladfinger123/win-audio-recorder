@@ -23,7 +23,7 @@ Windows **x64** 与 **ARM64** 通用会议录音工具（提供 **Rust + GPUI �
 - **图形界面版（Rust + GPUI 原生应用，推荐）**：
   - Intel / AMD Windows（x64）：`win-audio-recorder-gui-win-x64.exe`
   - Snapdragon / Windows on ARM（ARM64）：`win-audio-recorder-gui-win-arm64.exe`
-  - 详情见 [`gui/README.md`](gui/README.md)（支持 Field 亮色 / Obsidian 暗色双主题、OLED 声波与 24 段 LED 电平表、设备热切换、窗口自适应高度以及停录后选择是否保存）。
+  - 详情见 [`gui/README.md`](gui/README.md)（支持 Field 亮色 / Obsidian 暗色双主题、OLED 声波与 24 段 LED 电平表、后台托盘常驻、会议开始自动弹出提醒卡片一键录制、窗口自适应高度以及停录后选择是否保存）。
 - **命令行版（Python CLI）**：
   - Intel / AMD Windows（x64）：`win-audio-recorder-win-x64.exe`
   - Snapdragon / Windows on ARM（ARM64）：`win-audio-recorder-win-arm64.exe`

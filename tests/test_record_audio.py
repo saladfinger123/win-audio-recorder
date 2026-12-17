@@ -1,4 +1,5 @@
 from pathlib import Path
+import queue
 import sys
 import unittest
 
@@ -54,6 +55,36 @@ class RecordAudioTests(unittest.TestCase):
         rec_dir = ra.get_recordings_dir()
         self.assertIsInstance(rec_dir, Path)
         self.assertEqual(rec_dir.name, "Recordings")
+
+    def test_resolve_output_format_respects_wav_extension(self) -> None:
+        mp3_fmt = ra.detect_output_format()
+        wav_fmt = ra.resolve_output_format(mp3_fmt, Path("meeting.wav"))
+        self.assertEqual(wav_fmt.ext, ".wav")
+        self.assertEqual(wav_fmt.out_rate, 16000)
+        self.assertEqual(ra.resolve_output_format(mp3_fmt, Path("meeting.mp3")), mp3_fmt)
+        self.assertEqual(ra.resolve_output_format(mp3_fmt, None), mp3_fmt)
+
+    def test_pop_latest_mic_chunk_trims_backlog_and_keeps_sentinel(self) -> None:
+        q: queue.Queue[np.ndarray | None] = queue.Queue()
+        for i in range(6):
+            q.put(np.full(4, float(i), dtype=np.float32))
+        chunk, got = ra._pop_latest_mic_chunk(q, timeout=0.01, max_backlog=2)
+        self.assertTrue(got)
+        self.assertIsNotNone(chunk)
+        self.assertLessEqual(q.qsize(), 2)
+        self.assertGreaterEqual(float(chunk[0]), 3.0)
+
+        # 队列含结束哨兵 None 时不应丢弃哨兵，后续读取应收到结束信号
+        q2: queue.Queue[np.ndarray | None] = queue.Queue()
+        for i in range(4):
+            q2.put(np.full(4, float(i), dtype=np.float32))
+        q2.put(None)
+        last_audio, got_audio = ra._pop_latest_mic_chunk(q2, timeout=0.01, max_backlog=1)
+        self.assertTrue(got_audio)
+        self.assertIsNotNone(last_audio)
+        end_chunk, end_got = ra._pop_latest_mic_chunk(q2, timeout=0.01, max_backlog=1)
+        self.assertTrue(end_got)
+        self.assertIsNone(end_chunk)
 
 
 if __name__ == "__main__":

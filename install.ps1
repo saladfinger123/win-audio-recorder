@@ -9,8 +9,14 @@ $IconLocation = if (Test-Path "C:\Windows\System32\SndVol.exe") {
     "$env:SystemRoot\System32\shell32.dll,168"
 }
 
-$PrebuiltExe = Get-ChildItem -Path $ScriptDir -Filter "win-audio-recorder-win-*.exe" -ErrorAction SilentlyContinue |
-    Select-Object -First 1
+$PreferredArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" }
+$PreferredExePath = Join-Path $ScriptDir "win-audio-recorder-win-$PreferredArch.exe"
+$PrebuiltExe = if (Test-Path $PreferredExePath) {
+    Get-Item $PreferredExePath
+} else {
+    Get-ChildItem -Path $ScriptDir -Filter "win-audio-recorder-win-*.exe" -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+}
 
 $Shell = New-Object -ComObject WScript.Shell
 $Shortcut = $Shell.CreateShortcut($ShortcutPath)
