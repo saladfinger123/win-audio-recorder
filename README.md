@@ -8,7 +8,7 @@ Windows **x64** 与 **ARM64** 通用会议录音工具（提供 **Rust + GPUI �
 
 > Lightweight Windows x64 & ARM64 WASAPI loopback + microphone meeting audio recorder (native Rust + GPUI desktop app & Python CLI) outputting transcription-ready MP3/WAV files.
 
-### 立即下载（当前版本 `v1.2.1`）
+### 立即下载（当前版本 `v1.3.0`）
 
 [![下载 GUI 版 Windows x64](https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD_GUI_%E7%89%88-Windows_x64_(%E6%8E%A8%E8%8D%90)-FF4D00?style=for-the-badge)](https://github.com/saladfinger123/win-audio-recorder/releases/latest/download/win-audio-recorder-gui-win-x64.exe)
 [![下载 GUI 版 Windows ARM64](https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD_GUI_%E7%89%88-Windows_ARM64-FF4D00?style=for-the-badge)](https://github.com/saladfinger123/win-audio-recorder/releases/latest/download/win-audio-recorder-gui-win-arm64.exe)
@@ -31,7 +31,7 @@ Windows **x64** 与 **ARM64** 通用会议录音工具（提供 **Rust + GPUI �
 
 ### 方式一：直接下载可执行文件（推荐）
 
-最新正式版（`v1.2.1`）提供免安装单文件 `.exe`，按系统架构直接点击下载：
+最新正式版（`v1.3.0`）提供免安装单文件 `.exe`，按系统架构直接点击下载：
 
 | 版本 | 适用平台 | 直接下载 |
 | --- | --- | --- |

@@ -33,7 +33,7 @@ import numpy as np
 import soundcard as sc
 import soundfile as sf
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 
 CAPTURE_RATE = 48000
 BLOCK_FRAMES = 4800  # 100 ms；同时为 3 的整数倍，便于 48k -> 16k 降采样

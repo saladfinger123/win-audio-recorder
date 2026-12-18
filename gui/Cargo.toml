@@ -1,6 +1,6 @@
 [package]
 name = "win-audio-recorder-gui"
-version = "1.2.1"
+version = "1.3.0"
 edition = "2024"
 description = "Rust + GPUI desktop GUI for Windows WASAPI loopback + microphone meeting audio recorder"
 
