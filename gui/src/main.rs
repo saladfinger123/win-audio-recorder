@@ -7,6 +7,7 @@ mod reminder;
 mod state;
 mod tray;
 mod ui;
+mod updater;
 
 use anyhow::{Context as _, Result, anyhow};
 use audio::{ActiveRecording, OutputFormat, RecordingConfig};
@@ -17,9 +18,12 @@ use gpui::{
 use gpui_platform::application;
 use meeting::{MeetingEvent, MeetingWatcherHandle};
 use platform::{
-    acquire_single_instance_or_wake, attach_parent_console_if_needed, format_hms, format_size,
+    SingleInstanceGuard, acquire_single_instance_with_retry, attach_parent_console_if_needed,
+    format_hms, format_size, is_system_reduce_motion_enabled,
 };
-use reminder::{REMINDER_HEIGHT, REMINDER_SCREEN_MARGIN, REMINDER_WIDTH, ReminderCardView};
+use reminder::{
+    REMINDER_HEIGHT, REMINDER_SCREEN_MARGIN, REMINDER_WIDTH, ReminderCardView, UpdateCardView,
+};
 use state::RecorderStore;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -28,11 +32,17 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use tray::{TrayCommand, TrayHandle};
 use ui::{
-    DEFAULT_WINDOW_WIDTH, EmbeddedAssets, INITIAL_WINDOW_HEIGHT, MIN_WINDOW_HEIGHT,
-    MIN_WINDOW_WIDTH, RecorderView,
+    COMPACT_SCREEN_MARGIN, COMPACT_WINDOW_HEIGHT, COMPACT_WINDOW_WIDTH, DEFAULT_WINDOW_WIDTH,
+    EmbeddedAssets, INITIAL_WINDOW_HEIGHT, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, RecorderView,
+    compact::CompactRecorderView, new_compact_view,
+};
+use updater::{
+    ReleaseInfo, rollback_executable_swap, spawn_cleanup_old_thread, swap_executable_in_place,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const AUTO_UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(4);
+const AUTO_UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 
 struct CliArgs {
     version: bool,
@@ -42,6 +52,8 @@ struct CliArgs {
     no_mic: bool,
     minimized: bool,
     test_reminder: bool,
+    test_update: bool,
+    cleanup_old: Option<PathBuf>,
 }
 
 fn parse_cli_args() -> Result<CliArgs> {
@@ -53,6 +65,8 @@ fn parse_cli_args() -> Result<CliArgs> {
         no_mic: false,
         minimized: false,
         test_reminder: false,
+        test_update: false,
+        cleanup_old: None,
     };
     let mut format_explicit = false;
 
@@ -63,6 +77,13 @@ fn parse_cli_args() -> Result<CliArgs> {
             "--no-mic" => parsed.no_mic = true,
             "--minimized" => parsed.minimized = true,
             "--test-reminder" => parsed.test_reminder = true,
+            "--test-update" => parsed.test_update = true,
+            "--cleanup-old" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--cleanup-old 需要一个文件路径参数"))?;
+                parsed.cleanup_old = Some(PathBuf::from(val));
+            }
             "--duration" => {
                 let val = args
                     .next()
@@ -152,8 +173,12 @@ fn run_headless_duration(cli: CliArgs) -> Result<()> {
 struct WindowCoordinator {
     main_window: Option<WindowHandle<RecorderView>>,
     opening_main: bool,
+    compact_window: Option<WindowHandle<CompactRecorderView>>,
+    opening_compact: bool,
     reminder_window: Option<WindowHandle<ReminderCardView>>,
     opening_reminder: bool,
+    update_card_window: Option<WindowHandle<UpdateCardView>>,
+    opening_update_card: bool,
     has_tray: bool,
 }
 
@@ -162,6 +187,22 @@ fn open_or_focus_main_window(
     coord: &Rc<RefCell<WindowCoordinator>>,
     cx: &mut App,
 ) {
+    // 恢复完整主窗口时自动关闭迷你控制条与右下角更新卡片，保持单一控制界面避免状态重复
+    let (old_compact, old_update_card) = {
+        let mut c = coord.borrow_mut();
+        (c.compact_window.take(), c.update_card_window.take())
+    };
+    if let Some(old_compact) = old_compact {
+        let _ = old_compact.update(cx, |_, window, _| {
+            window.remove_window();
+        });
+    }
+    if let Some(old_update_card) = old_update_card {
+        let _ = old_update_card.update(cx, |_, window, _| {
+            window.remove_window();
+        });
+    }
+
     // 立即释放 RefCell 借用，避免后续 update / 清理过期句柄时触发 BorrowMutError panic
     let existing = coord.borrow().main_window;
     if let Some(existing) = existing {
@@ -207,7 +248,14 @@ fn open_or_focus_main_window(
     let coord_for_build = Rc::clone(coord);
     let coord_for_done = Rc::clone(coord);
     let open_task = cx.open_window(options, move |window, cx| {
-        let view = cx.new(|cx| RecorderView::new(store_clone.clone(), cx));
+        let store_for_compact = store_clone.clone();
+        let coord_for_compact = Rc::clone(&coord_for_build);
+        let on_enter_compact: Rc<dyn Fn(&mut gpui::Window, &mut App)> =
+            Rc::new(move |win, cx| {
+                open_compact_recorder_window(&store_for_compact, &coord_for_compact, cx);
+                win.remove_window();
+            });
+        let view = cx.new(|cx| RecorderView::new(store_clone.clone(), on_enter_compact, cx));
         let focus_handle = view.read(cx).focus_handle.clone();
         focus_handle.focus(window, cx);
 
@@ -270,6 +318,78 @@ fn open_or_focus_main_window(
     .detach();
 }
 
+fn open_compact_recorder_window(
+    store: &Entity<RecorderStore>,
+    coord: &Rc<RefCell<WindowCoordinator>>,
+    cx: &mut App,
+) {
+    if coord.borrow().compact_window.is_some() {
+        return;
+    }
+    {
+        let mut c = coord.borrow_mut();
+        if c.opening_compact {
+            return;
+        }
+        c.opening_compact = true;
+    }
+
+    // 迷你窗口默认以置顶浮窗启动，同步恢复 store 标志
+    store.update(cx, |s, cx| s.set_compact_always_on_top(true, cx));
+
+    let primary_visible = cx
+        .primary_display()
+        .map(|d| d.visible_bounds())
+        .unwrap_or_else(|| Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(720.0))));
+    let compact_size = size(px(COMPACT_WINDOW_WIDTH), px(COMPACT_WINDOW_HEIGHT));
+    let margin = px(COMPACT_SCREEN_MARGIN);
+    let origin = point(
+        primary_visible.origin.x + primary_visible.size.width - compact_size.width - margin,
+        primary_visible.origin.y + margin,
+    );
+
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, compact_size))),
+        titlebar: None,
+        focus: false,
+        show: true,
+        kind: WindowKind::PopUp,
+        is_movable: true,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Opaque,
+        ..Default::default()
+    };
+
+    let store_clone = store.clone();
+    let coord_for_build = Rc::clone(coord);
+    let coord_for_done = Rc::clone(coord);
+    let open_task = cx.open_window(options, move |window, cx| {
+        let coord_for_close = Rc::clone(&coord_for_build);
+        window.on_window_should_close(cx, move |_, _| {
+            coord_for_close.borrow_mut().compact_window = None;
+            true
+        });
+        let store_for_expand = store_clone.clone();
+        let coord_for_expand = Rc::clone(&coord_for_build);
+        let on_expand_main: Rc<dyn Fn(&mut gpui::Window, &mut App)> = Rc::new(move |win, cx| {
+            open_or_focus_main_window(&store_for_expand, &coord_for_expand, cx);
+            win.remove_window();
+        });
+        cx.new(|cx| new_compact_view(store_clone, on_expand_main, cx))
+    });
+
+    cx.spawn(async move |_cx| {
+        let res = open_task.await;
+        let mut c = coord_for_done.borrow_mut();
+        c.opening_compact = false;
+        if let Ok(handle) = res {
+            c.compact_window = Some(handle);
+        }
+    })
+    .detach();
+}
+
 fn show_meeting_reminder_card(
     store: &Entity<RecorderStore>,
     coord: &Rc<RefCell<WindowCoordinator>>,
@@ -285,10 +405,18 @@ fn show_meeting_reminder_card(
         c.opening_reminder = true;
     }
 
-    // 若已有旧提醒卡片，先取出并释放借用后再关闭
-    let old = coord.borrow_mut().reminder_window.take();
+    // 若已有旧提醒卡片或更新卡片，先取出并释放借用后再关闭，避免右下角叠窗
+    let (old, old_update) = {
+        let mut c = coord.borrow_mut();
+        (c.reminder_window.take(), c.update_card_window.take())
+    };
     if let Some(old) = old {
         let _ = old.update(cx, |_, window, _| {
+            window.remove_window();
+        });
+    }
+    if let Some(old_update) = old_update {
+        let _ = old_update.update(cx, |_, window, _| {
             window.remove_window();
         });
     }
@@ -353,6 +481,210 @@ fn show_meeting_reminder_card(
     .detach();
 }
 
+fn show_update_reminder_card(
+    store: &Entity<RecorderStore>,
+    coord: &Rc<RefCell<WindowCoordinator>>,
+    release: ReleaseInfo,
+    cx: &mut App,
+) {
+    // 仅在托盘静默驻留（无主窗口/迷你条/会议提醒）且空闲未跳过时弹出右下角卡片
+    {
+        let c = coord.borrow();
+        if c.main_window.is_some()
+            || c.opening_main
+            || c.compact_window.is_some()
+            || c.opening_compact
+            || c.reminder_window.is_some()
+            || c.opening_reminder
+            || c.opening_update_card
+        {
+            return;
+        }
+    }
+    if !store.read(cx).should_show_update_popup(&release.version) {
+        return;
+    }
+
+    let old = {
+        let mut c = coord.borrow_mut();
+        c.opening_update_card = true;
+        c.update_card_window.take()
+    };
+    if let Some(old) = old {
+        let _ = old.update(cx, |_, window, _| {
+            window.remove_window();
+        });
+    }
+
+    let ver_for_mark = release.version.clone();
+    store.update(cx, |s, _| s.mark_update_prompted(&ver_for_mark));
+
+    let primary_visible = cx
+        .primary_display()
+        .map(|d| d.visible_bounds())
+        .unwrap_or_else(|| Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(720.0))));
+
+    let card_size = size(px(REMINDER_WIDTH), px(REMINDER_HEIGHT));
+    let margin = px(REMINDER_SCREEN_MARGIN);
+    let origin = point(
+        primary_visible.origin.x + primary_visible.size.width - card_size.width - margin,
+        primary_visible.origin.y + primary_visible.size.height - card_size.height - margin,
+    );
+
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, card_size))),
+        titlebar: None,
+        focus: false,
+        show: true,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Opaque,
+        ..Default::default()
+    };
+
+    let store_clone = store.clone();
+    let store_for_done = store.clone();
+    let coord_for_build = Rc::clone(coord);
+    let coord_for_done = Rc::clone(coord);
+    let open_task = cx.open_window(options, move |window, cx| {
+        let coord_for_close = Rc::clone(&coord_for_build);
+        window.on_window_should_close(cx, move |_, _| {
+            coord_for_close.borrow_mut().update_card_window = None;
+            true
+        });
+
+        let store_for_start = store_clone.clone();
+        let coord_for_start = Rc::clone(&coord_for_build);
+        let on_start_update: Rc<dyn Fn(&mut gpui::Window, &mut App)> = Rc::new(move |win, cx| {
+            win.remove_window();
+            open_or_focus_main_window(&store_for_start, &coord_for_start, cx);
+            store_for_start.update(cx, |s, cx| s.start_update(cx));
+        });
+
+        cx.new(|cx| UpdateCardView::new(store_clone, release, on_start_update, window, cx))
+    });
+
+    cx.spawn(async move |cx| {
+        let res = open_task.await;
+        if let Ok(handle) = res {
+            let still_ok = cx.update(|cx| {
+                let s = store_for_done.read(cx);
+                let c = coord_for_done.borrow();
+                !s.is_recording()
+                    && !s.has_pending()
+                    && c.main_window.is_none()
+                    && c.reminder_window.is_none()
+            });
+            if !still_ok {
+                coord_for_done.borrow_mut().opening_update_card = false;
+                let _ = cx.update(|cx| {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                });
+                return;
+            }
+            let mut c = coord_for_done.borrow_mut();
+            c.opening_update_card = false;
+            c.update_card_window = Some(handle);
+        } else {
+            coord_for_done.borrow_mut().opening_update_card = false;
+        }
+    })
+    .detach();
+}
+
+fn close_all_windows(coord: &Rc<RefCell<WindowCoordinator>>, cx: &mut App) {
+    let (upd, rem, compact, main) = {
+        let mut c = coord.borrow_mut();
+        (
+            c.update_card_window.take(),
+            c.reminder_window.take(),
+            c.compact_window.take(),
+            c.main_window.take(),
+        )
+    };
+    if let Some(w) = upd {
+        let _ = w.update(cx, |_, window, _| window.remove_window());
+    }
+    if let Some(w) = rem {
+        let _ = w.update(cx, |_, window, _| window.remove_window());
+    }
+    if let Some(w) = compact {
+        let _ = w.update(cx, |_, window, _| window.remove_window());
+    }
+    if let Some(w) = main {
+        let _ = w.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
+fn perform_update_restart(
+    staged_path: PathBuf,
+    store: &Entity<RecorderStore>,
+    coord: &Rc<RefCell<WindowCoordinator>>,
+    single_instance: &Rc<RefCell<Option<SingleInstanceGuard>>>,
+    meeting_watcher: &Option<Arc<Mutex<MeetingWatcherHandle>>>,
+    tray_handle: &Option<Arc<Mutex<TrayHandle>>>,
+    cx: &mut App,
+) -> bool {
+    if store.read(cx).is_recording() || store.read(cx).has_pending() {
+        return false;
+    }
+
+    let current_exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(err) => {
+            store.update(cx, |s, cx| {
+                s.report_restart_error(format!("无法定位当前程序路径：{err}"), cx);
+            });
+            return false;
+        }
+    };
+
+    let old_path = match swap_executable_in_place(&current_exe, &staged_path) {
+        Ok(old) => old,
+        Err(err) => {
+            store.update(cx, |s, cx| {
+                s.report_restart_error(format!("替换新版本失败：{err}"), cx);
+            });
+            return false;
+        }
+    };
+
+    // 释放单实例互斥锁后再拉起新进程，避免新进程误判已有运行实例而提前退出
+    let _ = single_instance.borrow_mut().take();
+
+    let spawn_res = std::process::Command::new(&current_exe)
+        .arg("--cleanup-old")
+        .arg(&old_path)
+        .spawn();
+
+    if let Err(err) = spawn_res {
+        rollback_executable_swap(&current_exe, &old_path);
+        if let Ok(Some(guard)) = acquire_single_instance_with_retry(false, Duration::ZERO) {
+            *single_instance.borrow_mut() = Some(guard);
+        }
+        store.update(cx, |s, cx| {
+            s.report_restart_error(format!("启动新版本失败（已回滚旧版本）：{err}"), cx);
+        });
+        return false;
+    }
+
+    close_all_windows(coord, cx);
+    if let Some(w) = meeting_watcher.as_ref()
+        && let Ok(mut guard) = w.lock()
+    {
+        guard.shutdown();
+    }
+    if let Some(t) = tray_handle.as_ref()
+        && let Ok(mut guard) = t.lock()
+    {
+        guard.shutdown();
+    }
+    cx.quit();
+    true
+}
+
 fn main() -> Result<()> {
     let cli = match parse_cli_args() {
         Ok(c) => c,
@@ -371,14 +703,24 @@ fn main() -> Result<()> {
         return run_headless_duration(cli);
     }
 
-    // 单实例保护：若后台托盘已有实例，非 --minimized 启动时唤醒其主窗口并退出
-    let _single_instance = match acquire_single_instance_or_wake(!cli.minimized)? {
-        Some(guard) => guard,
-        None => return Ok(()),
+    // 单实例保护：自更新重启的新进程等待最多 3 秒待旧进程释放互斥锁；常规重复启动则唤醒已有主窗口并退出
+    let single_instance_retry = if cli.cleanup_old.is_some() {
+        Duration::from_secs(3)
+    } else {
+        Duration::ZERO
     };
+    let single_instance_guard =
+        match acquire_single_instance_with_retry(!cli.minimized, single_instance_retry)? {
+            Some(guard) => guard,
+            None => return Ok(()),
+        };
+
+    // 后台清理上次更新遗留的 `.exe.old` 备份文件
+    spawn_cleanup_old_thread(cli.cleanup_old);
 
     let start_minimized = cli.minimized;
     let test_reminder = cli.test_reminder;
+    let test_update = cli.test_update;
 
     // 捕获未预期 panic 写入临时日志，便于 GUI 无控制台模式下排障
     std::panic::set_hook(Box::new(|info| {
@@ -392,10 +734,14 @@ fn main() -> Result<()> {
         .with_assets(EmbeddedAssets)
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
+            let single_instance = Rc::new(RefCell::new(Some(single_instance_guard)));
+            // 同步 Windows 系统「减少动态效果」辅助功能偏好
+            cx.set_reduce_motion(is_system_reduce_motion_enabled());
+
             let store = cx.new(RecorderStore::new);
             let coord = Rc::new(RefCell::new(WindowCoordinator::default()));
 
-            // 统一监听所有窗口关闭事件（含 X、最小化、顶栏「托盘」按钮 remove_window 与提醒卡片自动收起）
+            // 统一监听所有窗口关闭事件（含 X、最小化、顶栏「托盘」按钮 remove_window、迷你模式与提醒卡片）
             let coord_for_closed = Rc::clone(&coord);
             cx.on_window_closed(move |_cx, closed_id| {
                 let mut c = coord_for_closed.borrow_mut();
@@ -404,24 +750,44 @@ fn main() -> Result<()> {
                 {
                     c.main_window = None;
                 }
+                if c.compact_window
+                    .is_some_and(|h| h.window_id() == closed_id)
+                {
+                    c.compact_window = None;
+                }
                 if c.reminder_window
                     .is_some_and(|h| h.window_id() == closed_id)
                 {
                     c.reminder_window = None;
+                }
+                if c.update_card_window
+                    .is_some_and(|h| h.window_id() == closed_id)
+                {
+                    c.update_card_window = None;
                 }
             })
             .detach();
 
             let (tray_tx, tray_rx) = std::sync::mpsc::channel::<TrayCommand>();
             let (meeting_tx, meeting_rx) = std::sync::mpsc::channel::<MeetingEvent>();
+            let (update_avail_tx, update_avail_rx) = std::sync::mpsc::channel::<ReleaseInfo>();
+            let (update_restart_tx, update_restart_rx) = std::sync::mpsc::channel::<PathBuf>();
             let shutdown_done = Arc::new((Mutex::new(false), Condvar::new()));
 
-            // 后台录制中途异常中断时自动拉起主窗口，避免静默进入 pending_save 后被误删
+            // 后台录制中途异常中断时自动拉起主窗口，避免静默进入 pending_save 后被误删；同时接入更新通知与重启回调
             let wake_tx = tray_tx.clone();
             store.update(cx, |s, _| {
                 s.set_unexpected_stop_callback(Arc::new(move || {
                     let _ = wake_tx.send(TrayCommand::ShowMainWindow);
                 }));
+                s.set_update_callbacks(
+                    Arc::new(move |rel| {
+                        let _ = update_avail_tx.send(rel);
+                    }),
+                    Arc::new(move |staged| {
+                        let _ = update_restart_tx.send(staged);
+                    }),
+                );
             });
 
             let initial_tray_state = store.read(cx).tray_visual_state();
@@ -523,10 +889,41 @@ fn main() -> Result<()> {
                 .detach();
             }
 
-            // 轻量前台事件桥接：消费托盘命令与会议开始事件
+            // 开发/自检辅助：--test-update 注入模拟新版本；常态下延迟 4 秒静默检查并每 24 小时复查
+            let store_for_update = store.clone();
+            cx.spawn(async move |cx| {
+                if test_update {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(450))
+                        .await;
+                    let _ = cx.update(|cx| {
+                        store_for_update.update(cx, |s, cx| s.inject_mock_update(cx));
+                    });
+                    return;
+                }
+                cx.background_executor()
+                    .timer(AUTO_UPDATE_INITIAL_DELAY)
+                    .await;
+                loop {
+                    let ok = cx.update(|cx| {
+                        store_for_update.update(cx, |s, cx| s.check_for_updates(false, cx));
+                        true
+                    });
+                    if !ok {
+                        break;
+                    }
+                    cx.background_executor().timer(AUTO_UPDATE_INTERVAL).await;
+                }
+            })
+            .detach();
+
+            // 轻量前台事件桥接：消费托盘命令、会议开始事件与更新提醒/重启事件
             let store_for_loop = store.clone();
             let coord_for_loop = Rc::clone(&coord);
             let shutdown_done_for_loop = Arc::clone(&shutdown_done);
+            let single_instance_for_loop = Rc::clone(&single_instance);
+            let watcher_for_loop = meeting_watcher.clone();
+            let tray_for_loop = tray_handle.clone();
             cx.spawn(async move |cx| {
                 loop {
                     cx.background_executor()
@@ -541,8 +938,20 @@ fn main() -> Result<()> {
                     while let Ok(ev) = meeting_rx.try_recv() {
                         meeting_events.push(ev);
                     }
+                    let mut update_releases = Vec::new();
+                    while let Ok(rel) = update_avail_rx.try_recv() {
+                        update_releases.push(rel);
+                    }
+                    let mut update_restarts = Vec::new();
+                    while let Ok(staged) = update_restart_rx.try_recv() {
+                        update_restarts.push(staged);
+                    }
 
-                    if tray_cmds.is_empty() && meeting_events.is_empty() {
+                    if tray_cmds.is_empty()
+                        && meeting_events.is_empty()
+                        && update_releases.is_empty()
+                        && update_restarts.is_empty()
+                    {
                         continue;
                     }
 
@@ -595,21 +1004,25 @@ fn main() -> Result<()> {
                                     TrayCommand::ToggleStartup => {
                                         store_for_loop.update(cx, |s, cx| s.toggle_startup(cx));
                                     }
+                                    TrayCommand::CheckForUpdates => {
+                                        open_or_focus_main_window(
+                                            &store_for_loop,
+                                            &coord_for_loop,
+                                            cx,
+                                        );
+                                        store_for_loop
+                                            .update(cx, |s, cx| s.check_for_updates(true, cx));
+                                    }
+                                    TrayCommand::StartUpdateFromTray => {
+                                        open_or_focus_main_window(
+                                            &store_for_loop,
+                                            &coord_for_loop,
+                                            cx,
+                                        );
+                                        store_for_loop.update(cx, |s, cx| s.start_update(cx));
+                                    }
                                     TrayCommand::QuitApp => {
-                                        let (rem, main) = {
-                                            let mut c = coord_for_loop.borrow_mut();
-                                            (c.reminder_window.take(), c.main_window.take())
-                                        };
-                                        if let Some(rem) = rem {
-                                            let _ = rem.update(cx, |_, window, _| {
-                                                window.remove_window();
-                                            });
-                                        }
-                                        if let Some(main) = main {
-                                            let _ = main.update(cx, |_, window, _| {
-                                                window.remove_window();
-                                            });
-                                        }
+                                        close_all_windows(&coord_for_loop, cx);
                                         cx.quit();
                                         return false;
                                     }
@@ -627,6 +1040,20 @@ fn main() -> Result<()> {
                                 }
                             }
 
+                            if let Some(staged_path) = update_restarts.into_iter().last()
+                                && perform_update_restart(
+                                    staged_path,
+                                    &store_for_loop,
+                                    &coord_for_loop,
+                                    &single_instance_for_loop,
+                                    &watcher_for_loop,
+                                    &tray_for_loop,
+                                    cx,
+                                )
+                            {
+                                return false;
+                            }
+
                             if let Some(ev) = meeting_events.into_iter().last()
                                 && !store_for_loop
                                     .read(cx)
@@ -636,6 +1063,13 @@ fn main() -> Result<()> {
                                     &store_for_loop,
                                     &coord_for_loop,
                                     ev,
+                                    cx,
+                                );
+                            } else if let Some(rel) = update_releases.into_iter().last() {
+                                show_update_reminder_card(
+                                    &store_for_loop,
+                                    &coord_for_loop,
+                                    rel,
                                     cx,
                                 );
                             }

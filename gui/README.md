@@ -19,6 +19,9 @@
 - **原生 WASAPI 双路混录与双格式编码**：
   - 默认自动跟随系统当前默认输出与麦克风设备（开录前自动刷新，热插拔耳机或失效设备自动回落），同步采集并实时混音；支持硬件拨动式麦克风开关、40ms 抖动预缓冲、系统休眠空白跳过与跨包连续重采样。
   - `MP3 · 48K`（内置 LAME 流式编码）与 `WAV · 16K`（16-bit PCM 单声道）一键切换。
+- **自动更新提醒与一键原地更新**：
+  - 启动延迟静默检查 + 后台每 24 小时检查 GitHub Releases（按架构自动匹配 `x64` / `arm64`，匿名 API 限流时自动降级为网页重定向检测）；支持主界面底部与托盘右键手动检查更新。
+  - 发现新版本时，主界面显示紧凑更新横幅，程序静默驻留托盘时在右下角弹出无焦点 TE 风格提醒卡片；点击「一键更新」通过原生 `WinHTTP`（自动继承系统代理）流式下载、强制校验 `SHA256SUMS.txt` 与 PE 文件头后原地安全交换重启，并保留快捷方式与开机自启路径（录音中或待保存确认态自动禁止中断重启）。
 - **窗口高度自适应与防误触保存确认**：
   - 按内容实际高度自动贴合窗口（受显示器工作区约束，不干扰手动拖拽与最大化）。
   - 录音期间流式写入系统临时目录；`2` 秒内连按两次 `Esc` 停止（屏蔽长按连发）后由用户明确选择「保存录音 (`Enter`)」或「不保存」（`Esc` 不会误触发丢弃）；后台录制中途设备断开自动拉起主窗口提醒，托盘退出或 Windows 关机/注销时自动刷盘落盘至 `Documents\Recordings\`。
@@ -50,6 +53,7 @@ cargo build --release --locked
 .\target\release\win-audio-recorder-gui.exe --version
 .\target\release\win-audio-recorder-gui.exe --minimized
 .\target\release\win-audio-recorder-gui.exe --test-reminder
+.\target\release\win-audio-recorder-gui.exe --test-update
 .\target\release\win-audio-recorder-gui.exe --duration 3 --format mp3
 .\target\release\win-audio-recorder-gui.exe --duration 3 --format wav --no-mic --output .\test.wav
 ```

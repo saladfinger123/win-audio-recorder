@@ -1,14 +1,21 @@
 use crate::audio::OutputFormat;
 use crate::meeting::MeetingEvent;
-use crate::state::RecorderStore;
-use crate::ui::{
-    FONT_MONO, FONT_UI, ICON_CHECK, ICON_CLOSE, Palette, format_code, icon, tnum,
+use crate::state::{RecorderStore, UpdateState};
+use crate::ui::components::{format_code, tooltip_view};
+use crate::ui::icons::{ICON_CHECK, ICON_CLOSE, ICON_DOWNLOAD, icon};
+use crate::ui::motion::{DURATION_TOAST_IN_MS, enter_animation, recording_pulse_animation};
+use crate::ui::tokens::{
+    Palette, RADIUS_SM, TEXT_BODY, TEXT_CAPTION, TEXT_HEADING, TEXT_LABEL, font_mono, font_ui,
 };
+use crate::updater::ReleaseInfo;
 use gpui::{
-    Animation, AnimationExt as _, Context, Entity, FontWeight, Render, Subscription, Task, Window,
-    div, prelude::*, pulsating_between, px, rgb, rgba,
+    AnimationExt as _, Context, Entity, FontWeight, Render, Subscription, Task, Window, div,
+    prelude::*, px, rgb, rgba,
 };
+use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub const REMINDER_WIDTH: f32 = 376.0;
 pub const REMINDER_HEIGHT: f32 = 136.0;
@@ -156,18 +163,27 @@ impl Render for ReminderCardView {
         };
         let countdown_paused = self.phase == CardPhase::Prompt && self.hovered;
 
+        // 末尾 180ms 自然淡出（减少动态效果模式下直接保持不透明直至关闭）
+        let fade_out_opacity = if !cx.reduce_motion() && self.remaining < Duration::from_millis(180)
+        {
+            (self.remaining.as_secs_f32() / 0.18).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
         div()
             .id("meeting-reminder-card")
             .size_full()
             .bg(rgb(p.chassis_bg))
             .text_color(rgb(p.text_primary))
-            .font_family(FONT_UI)
+            .font(font_ui(FontWeight::NORMAL))
             .border_1()
             .border_color(if self.phase == CardPhase::StartedFeedback {
                 rgba(p.accent_border)
             } else {
                 rgb(p.grid_line).into()
             })
+            .opacity(fade_out_opacity)
             .flex()
             .flex_col()
             .justify_between()
@@ -176,6 +192,11 @@ impl Render for ReminderCardView {
                 this.last_tick = Instant::now();
                 cx.notify();
             }))
+            .with_animation(
+                "reminder-card-enter",
+                enter_animation(DURATION_TOAST_IN_MS),
+                |el, t| el.opacity(t).pt(px((1.0 - t) * 6.0)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -188,11 +209,11 @@ impl Render for ReminderCardView {
                     .child(self.render_top_group(p, format, mic_active, cx))
                     .child(self.render_actions(p, cx)),
             )
-            // 底部 3px 自动收起倒计时进度条（悬停暂停时弱化提示）
+            // 底部 2.5px 自动收起倒计时进度条（悬停暂停时弱化提示）
             .child(
                 div()
                     .w_full()
-                    .h(px(3.0))
+                    .h(px(2.5))
                     .bg(rgb(p.panel_bg))
                     .child(
                         div()
@@ -232,18 +253,15 @@ impl ReminderCardView {
 
         let status_dot = div()
             .flex_none()
-            .w(px(8.0))
-            .h(px(8.0))
+            .w(px(7.5))
+            .h(px(7.5))
             .rounded_full()
             .bg(rgb(p.accent));
         let status_dot = if self.phase == CardPhase::StartedFeedback {
             status_dot
                 .with_animation(
                     "reminder-rec-pulse",
-                    Animation::new(Duration::from_millis(1200))
-                        .repeat()
-                        .with_easing(pulsating_between(0.35, 1.0))
-                        .with_max_fps(24.0),
+                    recording_pulse_animation(),
                     |el, alpha| el.opacity(alpha),
                 )
                 .into_any_element()
@@ -272,10 +290,8 @@ impl ReminderCardView {
                             .child(
                                 div()
                                     .flex_none()
-                                    .font_family(FONT_MONO)
-                                    .font_features(tnum())
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::BOLD)
+                                    .font(font_mono(FontWeight::BOLD))
+                                    .text_size(px(TEXT_CAPTION))
                                     .text_color(rgb(p.accent))
                                     .child(code),
                             )
@@ -285,8 +301,8 @@ impl ReminderCardView {
                                     .min_w_0()
                                     .overflow_hidden()
                                     .truncate()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font(font_ui(FontWeight::SEMIBOLD))
+                                    .text_size(px(TEXT_HEADING))
                                     .text_color(rgb(p.text_primary))
                                     .child(title),
                             ),
@@ -297,43 +313,44 @@ impl ReminderCardView {
                             .flex_none()
                             .w(px(26.0))
                             .h(px(26.0))
-                            .rounded(px(5.0))
+                            .rounded(px(RADIUS_SM))
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
                             .hover(move |s| s.bg(rgb(p.panel_hover)))
                             .active(move |s| s.bg(rgb(p.well_bg)))
+                            .tooltip(tooltip_view(p, "关闭提醒"))
                             .on_click(cx.listener(|this, _, window, _| {
                                 this.on_dismiss_clicked(window);
                             }))
-                            .child(icon(ICON_CLOSE, 13.5, p.text_secondary)),
+                            .child(icon(ICON_CLOSE, 14.0, p.text_secondary)),
                     ),
             )
             .when(self.phase == CardPhase::Prompt, |el| {
                 el.child(
                     div()
-                        .pl(px(16.0))
+                        .pl(px(15.5))
                         .flex()
                         .items_center()
                         .gap_1p5()
                         .child(
                             div()
-                                .font_family(FONT_MONO)
-                                .font_features(tnum())
-                                .text_size(px(11.5))
+                                .font(font_mono(FontWeight::MEDIUM))
+                                .text_size(px(TEXT_CAPTION))
                                 .text_color(rgb(p.text_secondary))
                                 .child(format_code(format)),
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(TEXT_CAPTION))
                                 .text_color(rgb(p.text_muted))
                                 .child("·"),
                         )
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .font(font_ui(FontWeight::NORMAL))
+                                .text_size(px(TEXT_LABEL))
                                 .text_color(rgb(p.text_secondary))
                                 .child(if mic_active {
                                     "系统声音 + 麦克风"
@@ -357,7 +374,7 @@ impl ReminderCardView {
                         .flex_1()
                         .h(px(36.0))
                         .px_3p5()
-                        .rounded(px(5.0))
+                        .rounded(px(RADIUS_SM))
                         .bg(rgb(p.accent))
                         .flex()
                         .items_center()
@@ -376,8 +393,8 @@ impl ReminderCardView {
                         )
                         .child(
                             div()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font(font_ui(FontWeight::SEMIBOLD))
+                                .text_size(px(TEXT_BODY))
                                 .text_color(rgb(0xFAF9F6))
                                 .child("一键开始录制"),
                         ),
@@ -387,7 +404,7 @@ impl ReminderCardView {
                         .id("btn-reminder-ignore")
                         .h(px(36.0))
                         .px_3p5()
-                        .rounded(px(5.0))
+                        .rounded(px(RADIUS_SM))
                         .bg(rgb(p.panel_bg))
                         .border_1()
                         .border_color(rgb(p.grid_line))
@@ -402,7 +419,8 @@ impl ReminderCardView {
                         }))
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .font(font_ui(FontWeight::NORMAL))
+                                .text_size(px(TEXT_LABEL))
                                 .text_color(rgb(p.text_secondary))
                                 .child("本次忽略"),
                         ),
@@ -417,28 +435,333 @@ impl ReminderCardView {
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .child(icon(ICON_CHECK, 14.0, p.accent))
+                        .child(icon(ICON_CHECK, 14.5, p.accent))
                         .child(
                             div()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
+                                .font(font_ui(FontWeight::MEDIUM))
+                                .text_size(px(TEXT_BODY))
                                 .text_color(rgb(p.text_primary))
                                 .child(format!("正在后台录制 {} 音频", self.meeting.app_name)),
                         ),
                 )
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .font(font_ui(FontWeight::NORMAL))
+                        .text_size(px(TEXT_LABEL))
                         .text_color(rgb(p.text_secondary))
                         .child("托盘图标已切换为红点态，点击托盘可随时查看或停止"),
                 )
                 .into_any_element(),
             CardPhase::Error(msg) => div()
-                .text_size(px(12.5))
+                .font(font_ui(FontWeight::NORMAL))
+                .text_size(px(TEXT_BODY))
                 .text_color(rgb(p.err_fg))
                 .child(msg.clone())
                 .into_any_element(),
         }
+    }
+}
+
+/// 后台托盘驻留时的新版本右下角浮窗提醒卡片（TE 工业风，置顶不抢焦点，支持一键更新或跳过此版本）。
+pub struct UpdateCardView {
+    store: Entity<RecorderStore>,
+    release: ReleaseInfo,
+    on_start_update: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    hovered: bool,
+    remaining: Duration,
+    total: Duration,
+    last_tick: Instant,
+    _store_sub: Subscription,
+    _timer_task: Option<Task<()>>,
+}
+
+impl UpdateCardView {
+    pub fn new(
+        store: Entity<RecorderStore>,
+        release: ReleaseInfo,
+        on_start_update: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let store_sub = cx.observe(&store, |_, _, cx| {
+            cx.notify();
+        });
+        let timer_task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(PROMPT_TICK_MS))
+                    .await;
+                let keep_going = this
+                    .update_in(cx, |view, window, cx| {
+                        let should_close = {
+                            let s = view.store.read(cx);
+                            s.is_recording()
+                                || s.has_pending()
+                                || !matches!(s.update_state, UpdateState::Available(_))
+                        };
+                        if should_close {
+                            window.remove_window();
+                            return false;
+                        }
+
+                        let now = Instant::now();
+                        let elapsed = now.saturating_duration_since(view.last_tick);
+                        view.last_tick = now;
+
+                        if view.hovered {
+                            return true;
+                        }
+                        if view.remaining <= elapsed {
+                            view.remaining = Duration::ZERO;
+                            window.remove_window();
+                            return false;
+                        }
+                        view.remaining -= elapsed;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+
+        Self {
+            store,
+            release,
+            on_start_update,
+            hovered: false,
+            remaining: AUTO_DISMISS_DURATION,
+            total: AUTO_DISMISS_DURATION,
+            last_tick: Instant::now(),
+            _store_sub: store_sub,
+            _timer_task: Some(timer_task),
+        }
+    }
+
+    fn on_dismiss_clicked(&mut self, window: &mut Window) {
+        self._timer_task = None;
+        window.remove_window();
+    }
+}
+
+impl Render for UpdateCardView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.store.read(cx).theme;
+        let p = Palette::for_theme(theme);
+
+        let progress_ratio = if self.total.is_zero() {
+            0.0
+        } else {
+            (self.remaining.as_secs_f32() / self.total.as_secs_f32()).clamp(0.0, 1.0)
+        };
+        let fade_out_opacity = if !cx.reduce_motion() && self.remaining < Duration::from_millis(180)
+        {
+            (self.remaining.as_secs_f32() / 0.18).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        let subtitle = self
+            .release
+            .summary
+            .clone()
+            .unwrap_or_else(|| format!("v{APP_VERSION} → v{} · 点击即可自动校验并替换", self.release.version));
+        let on_start_update = Rc::clone(&self.on_start_update);
+        let skip_ver = self.release.version.clone();
+
+        div()
+            .id("update-reminder-card")
+            .size_full()
+            .bg(rgb(p.chassis_bg))
+            .text_color(rgb(p.text_primary))
+            .font(font_ui(FontWeight::NORMAL))
+            .border_1()
+            .border_color(rgba(p.accent_border))
+            .opacity(fade_out_opacity)
+            .flex()
+            .flex_col()
+            .justify_between()
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.hovered = *hovered;
+                this.last_tick = Instant::now();
+                cx.notify();
+            }))
+            .with_animation(
+                "update-card-enter",
+                enter_animation(DURATION_TOAST_IN_MS),
+                |el, t| el.opacity(t).pt(px((1.0 - t) * 6.0)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .px_4()
+                    .pt_3()
+                    .pb_3()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .w(px(7.5))
+                                                    .h(px(7.5))
+                                                    .rounded_full()
+                                                    .bg(rgb(p.accent)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .font(font_mono(FontWeight::BOLD))
+                                                    .text_size(px(TEXT_CAPTION))
+                                                    .text_color(rgb(p.accent))
+                                                    .child("UPDATE"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .truncate()
+                                                    .font(font_ui(FontWeight::SEMIBOLD))
+                                                    .text_size(px(TEXT_HEADING))
+                                                    .text_color(rgb(p.text_primary))
+                                                    .child(format!(
+                                                        "发现新版本 v{}",
+                                                        self.release.version
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-update-card-close")
+                                            .flex_none()
+                                            .w(px(26.0))
+                                            .h(px(26.0))
+                                            .rounded(px(RADIUS_SM))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(p.panel_hover)))
+                                            .active(move |s| s.bg(rgb(p.well_bg)))
+                                            .tooltip(tooltip_view(p, "稍后提醒"))
+                                            .on_click(cx.listener(|this, _, window, _| {
+                                                this.on_dismiss_clicked(window);
+                                            }))
+                                            .child(icon(ICON_CLOSE, 14.0, p.text_secondary)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .pl(px(15.5))
+                                    .overflow_hidden()
+                                    .truncate()
+                                    .font(font_ui(FontWeight::NORMAL))
+                                    .text_size(px(TEXT_LABEL))
+                                    .text_color(rgb(p.text_secondary))
+                                    .child(subtitle),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("btn-update-card-now")
+                                    .flex_1()
+                                    .h(px(36.0))
+                                    .px_3p5()
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(rgb(p.accent))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_1p5()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(p.accent_hover)))
+                                    .active(move |s| s.bg(rgb(p.accent_active)))
+                                    .on_click(move |_, window, cx| {
+                                        on_start_update(window, cx);
+                                    })
+                                    .child(icon(ICON_DOWNLOAD, 14.0, 0xFAF9F6))
+                                    .child(
+                                        div()
+                                            .font(font_ui(FontWeight::SEMIBOLD))
+                                            .text_size(px(TEXT_BODY))
+                                            .text_color(rgb(0xFAF9F6))
+                                            .child("一键更新"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-update-card-skip")
+                                    .h(px(36.0))
+                                    .px_3()
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(rgb(p.panel_bg))
+                                    .border_1()
+                                    .border_color(rgb(p.grid_line))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(p.panel_hover)))
+                                    .active(move |s| s.bg(rgb(p.well_bg)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let ver = skip_ver.clone();
+                                        this.store.update(cx, |s, cx| {
+                                            s.ignore_update_version(ver, cx);
+                                        });
+                                        this.on_dismiss_clicked(window);
+                                    }))
+                                    .child(
+                                        div()
+                                            .font(font_ui(FontWeight::NORMAL))
+                                            .text_size(px(TEXT_LABEL))
+                                            .text_color(rgb(p.text_secondary))
+                                            .child("跳过此版本"),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(2.5))
+                    .bg(rgb(p.panel_bg))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(progress_ratio))
+                            .bg(if self.hovered {
+                                rgb(p.text_muted)
+                            } else {
+                                rgb(p.accent)
+                            }),
+                    ),
+            )
     }
 }
 

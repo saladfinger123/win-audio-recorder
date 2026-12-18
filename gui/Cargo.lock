@@ -5191,6 +5191,8 @@ dependencies = [
  "gpui_platform",
  "hound",
  "mp3lame-encoder",
+ "serde_json",
+ "sha2",
  "wasapi",
  "windows 0.62.2",
 ]

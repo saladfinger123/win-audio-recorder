@@ -35,6 +35,7 @@ const CMD_TOGGLE_RECORD: usize = 1002;
 const CMD_TOGGLE_MEETING_REMINDER: usize = 1003;
 const CMD_TOGGLE_STARTUP: usize = 1004;
 const CMD_QUIT: usize = 1005;
+const CMD_UPDATE: usize = 1006;
 const SHOW_DEBOUNCE: Duration = Duration::from_millis(350);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +44,8 @@ pub enum TrayCommand {
     ToggleRecording,
     ToggleMeetingReminder,
     ToggleStartup,
+    CheckForUpdates,
+    StartUpdateFromTray,
     QuitApp,
     SystemShutdown,
 }
@@ -240,11 +243,12 @@ unsafe fn add_or_update_tray_icon(hwnd: HWND, ctx: &TrayWindowCtx, is_add: bool)
     let state = ctx
         .shared_state
         .lock()
-        .map(|g| *g)
+        .map(|g| g.clone())
         .unwrap_or(TrayVisualState {
             phase: TrayRecordingPhase::Idle,
             meeting_reminder_enabled: true,
             startup_enabled: false,
+            available_update_version: None,
         });
 
     let icon = match state.phase {
@@ -252,7 +256,7 @@ unsafe fn add_or_update_tray_icon(hwnd: HWND, ctx: &TrayWindowCtx, is_add: bool)
         TrayRecordingPhase::Idle | TrayRecordingPhase::PendingSave => ctx.icon_idle,
     };
 
-    let tip = format_tray_tooltip(state);
+    let tip = format_tray_tooltip(&state);
     let mut sz_tip = [0u16; 128];
     for (dst, src) in sz_tip.iter_mut().take(127).zip(tip.encode_utf16()) {
         *dst = src;
@@ -293,7 +297,7 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn format_tray_tooltip(state: TrayVisualState) -> String {
+fn format_tray_tooltip(state: &TrayVisualState) -> String {
     match state.phase {
         TrayRecordingPhase::Recording { elapsed_secs } => {
             format!(
@@ -305,7 +309,9 @@ fn format_tray_tooltip(state: TrayVisualState) -> String {
             format!("Win Audio Recorder v{APP_VERSION} — 待确认保存录音")
         }
         TrayRecordingPhase::Idle => {
-            if state.meeting_reminder_enabled {
+            if let Some(ver) = state.available_update_version.as_deref() {
+                format!("Win Audio Recorder v{APP_VERSION} — 有新版本 v{ver}")
+            } else if state.meeting_reminder_enabled {
                 format!("Win Audio Recorder v{APP_VERSION} — 待机（会议提醒已开启）")
             } else {
                 format!("Win Audio Recorder v{APP_VERSION} — 待机")
@@ -318,11 +324,12 @@ unsafe fn show_context_menu(hwnd: HWND, ctx: &TrayWindowCtx) {
     let state = ctx
         .shared_state
         .lock()
-        .map(|g| *g)
+        .map(|g| g.clone())
         .unwrap_or(TrayVisualState {
             phase: TrayRecordingPhase::Idle,
             meeting_reminder_enabled: true,
             startup_enabled: false,
+            available_update_version: None,
         });
 
     unsafe {
@@ -379,6 +386,17 @@ unsafe fn show_context_menu(hwnd: HWND, ctx: &TrayWindowCtx) {
         );
 
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        if let Some(ver) = state.available_update_version.as_deref() {
+            let label_wide: Vec<u16> = format!("发现新版本 v{ver}（一键更新）")
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_UPDATE, PCWSTR(label_wide.as_ptr()));
+        } else {
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_UPDATE, w!("检查更新"));
+        }
+
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT, w!("退出程序"));
 
         let mut pt = POINT::default();
@@ -400,6 +418,11 @@ unsafe fn show_context_menu(hwnd: HWND, ctx: &TrayWindowCtx) {
             CMD_TOGGLE_RECORD => Some(TrayCommand::ToggleRecording),
             CMD_TOGGLE_MEETING_REMINDER => Some(TrayCommand::ToggleMeetingReminder),
             CMD_TOGGLE_STARTUP => Some(TrayCommand::ToggleStartup),
+            CMD_UPDATE => Some(if state.available_update_version.is_some() {
+                TrayCommand::StartUpdateFromTray
+            } else {
+                TrayCommand::CheckForUpdates
+            }),
             CMD_QUIT => Some(TrayCommand::QuitApp),
             _ => None,
         };
@@ -490,17 +513,28 @@ mod tests {
             phase: TrayRecordingPhase::Idle,
             meeting_reminder_enabled: true,
             startup_enabled: false,
+            available_update_version: None,
         };
-        let idle_tip = format_tray_tooltip(idle);
+        let idle_tip = format_tray_tooltip(&idle);
         assert!(idle_tip.contains("会议提醒已开启"));
         assert!(idle_tip.contains(&format!("v{APP_VERSION}")));
+
+        let with_update = TrayVisualState {
+            phase: TrayRecordingPhase::Idle,
+            meeting_reminder_enabled: true,
+            startup_enabled: false,
+            available_update_version: Some("1.3.0".to_string()),
+        };
+        let update_tip = format_tray_tooltip(&with_update);
+        assert!(update_tip.contains("有新版本 v1.3.0"));
 
         let rec = TrayVisualState {
             phase: TrayRecordingPhase::Recording { elapsed_secs: 125 },
             meeting_reminder_enabled: true,
             startup_enabled: false,
+            available_update_version: Some("1.3.0".to_string()),
         };
-        let rec_tip = format_tray_tooltip(rec);
+        let rec_tip = format_tray_tooltip(&rec);
         assert!(rec_tip.contains("00:02:05"));
         assert!(rec_tip.contains(&format!("v{APP_VERSION}")));
     }
@@ -514,6 +548,7 @@ mod tests {
                 phase: TrayRecordingPhase::Idle,
                 meeting_reminder_enabled: true,
                 startup_enabled: false,
+                available_update_version: None,
             },
             tx,
             None,

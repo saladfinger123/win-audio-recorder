@@ -2,10 +2,10 @@ use anyhow::{Context as _, Result};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError, HANDLE,
-    LPARAM, WPARAM,
+    LPARAM, POINT, WPARAM,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Console::{
@@ -17,9 +17,15 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::Shell::{FOLDERID_Documents, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows::Win32::UI::Shell::{
+    FOLDERID_Documents, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_APP,
+    AllowSetForegroundWindow, FindWindowW, GA_ROOT, GetAncestor, GetCursorPos,
+    GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, PostMessageW,
+    SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetWindowPos, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WM_APP,
+    WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -167,8 +173,31 @@ pub fn open_folder(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 将秒数格式化为 `HH:MM:SS`。
-pub fn format_hms(seconds: f64) -> String {
+/// 在系统默认浏览器中打开受信任的 HTTPS 链接（仅允许 `https://` 且不含控制字符）。
+pub fn open_url(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") || trimmed.chars().any(|c| c.is_control()) {
+        anyhow::bail!("拒绝打开非 HTTPS 或含非法字符的链接：{trimmed}");
+    }
+    let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let res = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        if (res.0 as usize) <= 32 {
+            anyhow::bail!("调用系统默认浏览器打开链接失败（代码 {}）", res.0 as usize);
+        }
+    }
+    Ok(())
+}
+
+/// 将秒数拆分为 `(HH, MM, SS)` 三段等宽字符串，便于时间码中弱化冒号亮度并兼容百小时录制。
+pub fn format_hms_parts(seconds: f64) -> (String, String, String) {
     let sec = if seconds.is_finite() && seconds > 0.0 {
         seconds as u64
     } else {
@@ -177,7 +206,64 @@ pub fn format_hms(seconds: f64) -> String {
     let h = sec / 3600;
     let m = (sec % 3600) / 60;
     let s = sec % 60;
-    format!("{h:02}:{m:02}:{s:02}")
+    (format!("{h:02}"), format!("{m:02}"), format!("{s:02}"))
+}
+
+/// 将秒数格式化为 `HH:MM:SS`。
+pub fn format_hms(seconds: f64) -> String {
+    let (h, m, s) = format_hms_parts(seconds);
+    format!("{h}:{m}:{s}")
+}
+
+/// 查询 Windows 辅助功能「关闭动画效果」系统偏好设置。
+pub fn is_system_reduce_motion_enabled() -> bool {
+    let mut client_animations_enabled: i32 = 1;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut client_animations_enabled as *mut i32).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    };
+    ok && client_animations_enabled == 0
+}
+
+/// 切换鼠标指针下方且属于当前进程的顶级窗口置顶状态（用于迷你录音控制条的置顶开关）。
+pub fn set_window_under_cursor_topmost(topmost: bool) -> bool {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return false;
+        }
+        let hit = WindowFromPoint(pt);
+        if hit.is_invalid() {
+            return false;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        let target = if root.is_invalid() { hit } else { root };
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(target, Some(&mut pid));
+        if pid != std::process::id() {
+            return false;
+        }
+        let insert_after = if topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        SetWindowPos(
+            target,
+            Some(insert_after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+        .is_ok()
+    }
 }
 
 /// 将字节数格式化为人类可读大小（B / KB / MB）。
@@ -260,13 +346,24 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-/// 尝试获取单实例锁。若已有实例在后台运行，按需授予前台权限并唤醒其主窗口，随后返回 `Ok(None)`。
-pub fn acquire_single_instance_or_wake(wake_existing: bool) -> Result<Option<SingleInstanceGuard>> {
+/// 带可选等待重试的单实例锁获取（供自更新重启的新进程等待旧进程释放互斥锁；常规启动传 `Duration::ZERO`）。
+pub fn acquire_single_instance_with_retry(
+    wake_existing: bool,
+    retry_timeout: Duration,
+) -> Result<Option<SingleInstanceGuard>> {
+    let deadline = Instant::now() + retry_timeout;
     unsafe {
-        let handle = CreateMutexW(None, false, SINGLE_INSTANCE_MUTEX)
-            .context("创建单实例互斥锁失败")?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        loop {
+            let handle = CreateMutexW(None, false, SINGLE_INSTANCE_MUTEX)
+                .context("创建单实例互斥锁失败")?;
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                return Ok(Some(SingleInstanceGuard { handle }));
+            }
             let _ = CloseHandle(handle);
+            if Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
             if wake_existing
                 && let Ok(hwnd) = FindWindowW(TRAY_WINDOW_CLASS_NAME, PCWSTR::null())
                 && !hwnd.is_invalid()
@@ -280,7 +377,6 @@ pub fn acquire_single_instance_or_wake(wake_existing: bool) -> Result<Option<Sin
             }
             return Ok(None);
         }
-        Ok(Some(SingleInstanceGuard { handle }))
     }
 }
 
@@ -295,6 +391,7 @@ pub struct AppSettings {
     pub include_mic: bool,
     pub meeting_reminder: bool,
     pub close_to_tray: bool,
+    pub ignored_update_version: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -305,25 +402,35 @@ impl Default for AppSettings {
             include_mic: true,
             meeting_reminder: true,
             close_to_tray: true,
+            ignored_update_version: None,
         }
     }
 }
 
 impl AppSettings {
     pub fn to_ini(&self) -> String {
-        format!(
+        let mut out = format!(
             "theme_dark={}\nformat_wav={}\ninclude_mic={}\nmeeting_reminder={}\nclose_to_tray={}\n",
             self.theme_dark,
             self.format_wav,
             self.include_mic,
             self.meeting_reminder,
             self.close_to_tray,
-        )
+        );
+        if let Some(ver) = self
+            .ignored_update_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('\n') && !s.contains('\r'))
+        {
+            out.push_str(&format!("ignored_update_version={ver}\n"));
+        }
+        out
     }
 
     pub fn from_ini(raw: &str) -> Self {
         let mut settings = Self::default();
-        for line in raw.lines() {
+        for line in raw.trim_start_matches('\u{feff}').lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
@@ -331,12 +438,22 @@ impl AppSettings {
             let Some((k, v)) = trimmed.split_once('=') else {
                 continue;
             };
-            let parsed = match v.trim() {
+            let key = k.trim();
+            let val = v.trim();
+            if key == "ignored_update_version" {
+                settings.ignored_update_version = if val.is_empty() {
+                    None
+                } else {
+                    Some(val.trim_start_matches(['v', 'V']).to_string())
+                };
+                continue;
+            }
+            let parsed = match val {
                 "true" | "1" => true,
                 "false" | "0" => false,
                 _ => continue,
             };
-            match k.trim() {
+            match key {
                 "theme_dark" => settings.theme_dark = parsed,
                 "format_wav" => settings.format_wav = parsed,
                 "include_mic" => settings.include_mic = parsed,
@@ -502,6 +619,10 @@ mod tests {
         assert_eq!(format_hms(-1.0), "00:00:00");
         assert_eq!(format_hms(65.9), "00:01:05");
         assert_eq!(format_hms(3661.0), "01:01:01");
+        assert_eq!(
+            format_hms_parts(366_105.0),
+            ("101".to_string(), "41".to_string(), "45".to_string())
+        );
 
         assert_eq!(format_size(512), "512 B");
         assert_eq!(format_size(1536), "1.5 KB");
@@ -586,15 +707,19 @@ mod tests {
             include_mic: false,
             meeting_reminder: false,
             close_to_tray: true,
+            ignored_update_version: Some("1.3.0".to_string()),
         };
         let parsed = AppSettings::from_ini(&custom.to_ini());
         assert_eq!(parsed, custom);
 
-        // 含注释与无效字段时回退到默认值而不崩溃
-        let partial = AppSettings::from_ini("# comment\ntheme_dark=1\nbad_line\nformat_wav=maybe\n");
+        // 含 UTF-8 BOM、注释、带 v 前缀版本与无效字段时也能正确解析并回退到默认值
+        let partial = AppSettings::from_ini(
+            "\u{feff}theme_dark=true\n# comment\nbad_line\nformat_wav=maybe\nignored_update_version=v1.4.2\n",
+        );
         assert!(partial.theme_dark);
         assert!(!partial.format_wav);
         assert!(partial.include_mic);
         assert!(partial.meeting_reminder);
+        assert_eq!(partial.ignored_update_version.as_deref(), Some("1.4.2"));
     }
 }
