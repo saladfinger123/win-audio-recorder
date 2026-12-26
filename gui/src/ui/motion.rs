@@ -33,7 +33,9 @@ pub(crate) const DURATION_REMINDER_SLIDE_MS: u64 = 260;
 pub(crate) const DURATION_REMINDER_BORDER_MS: u64 = 680;
 pub(crate) const DURATION_REMINDER_RIPPLE_MS: u64 = 460;
 
-/// 装饰动画帧周期（17ms ≈ 58.8fps，高刷屏上也严格不超过 60fps）。
+/// 主窗口 / 迷你条动画帧的最小间隔：对齐垂直同步后 60Hz、120Hz 屏均为 60fps（144Hz 为 72fps，75Hz 为 75fps）。
+pub(crate) const FX_MIN_FRAME_GAP_MICROS: u64 = 12_500;
+/// 提醒卡片短时动效的定时器帧周期（17ms ≈ 58.8fps）。
 pub(crate) const FX_FRAME_INTERVAL_MS: u64 = 17;
 /// M4 峰值残影衰减速率（约 0.9 / 秒）。
 pub(crate) const AFTERGLOW_DECAY_PER_SEC: f32 = 0.9;

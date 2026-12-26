@@ -4,6 +4,7 @@ use crate::ui::motion::{
     DURATION_DISCARD_FADE_MS, DURATION_FREEZE_MS, DURATION_HALO_RETRACT_MS,
     DURATION_IGNITION_RING_DELAY_MS, DURATION_IGNITION_RING_MS, DURATION_ROUTING_STAGGER_MS,
     DURATION_ROUTING_TOTAL_MAX_MS, DURATION_SAVE_CONVERGE_MS, DURATION_THEME_MS,
+    FX_MIN_FRAME_GAP_MICROS,
     WAVEFORM_BAR_INTERVAL_SECS, WAVEFORM_FRAMES_PER_BAR, ease_in_out_cubic, ease_in_quad,
     ease_out_cubic,
 };
@@ -18,6 +19,24 @@ use gpui::{
 };
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::{Duration, Instant};
+
+/// 距上次绘制是否已满最小帧间隔（由垂直同步回调调用）。
+pub(crate) fn fx_frame_due(last_render_at: Option<Instant>, now: Instant) -> bool {
+    last_render_at.is_none_or(|at| {
+        now.saturating_duration_since(at) >= Duration::from_micros(FX_MIN_FRAME_GAP_MICROS)
+    })
+}
+
+/// 已排队的动画帧能否代替一次普通刷新；若动画帧停滞（超过 100ms 未绘制）则仍走普通刷新兜底。
+pub(crate) fn fx_frame_covers_notify(
+    frame_pending: bool,
+    last_render_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    frame_pending
+        && last_render_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(100))
+}
 
 /// 粒子上限（严格固定容量，零堆分配）。
 pub(crate) const MAX_SPARKS: usize = 24;
@@ -1908,5 +1927,20 @@ mod tests {
         assert!((x1 - 10.0).abs() < 1e-4 && (y1 - 20.0).abs() < 1e-4);
         let (xh, yh) = rect_perimeter_point(10.0, 20.0, 300.0, 100.0, 0.5);
         assert!((xh - 310.0).abs() < 1e-4 && (yh - 120.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_fx_frame_pacing_caps_rate_and_falls_back_when_stalled() {
+        let t0 = Instant::now();
+        let at = |us: u64| t0 + Duration::from_micros(us);
+        assert!(fx_frame_due(None, t0));
+        // 120Hz：第一次垂直同步顺延，第二次绘制（60fps）；60Hz：每次绘制
+        assert!(!fx_frame_due(Some(t0), at(8_333)));
+        assert!(fx_frame_due(Some(t0), at(16_666)));
+
+        assert!(fx_frame_covers_notify(true, Some(t0), at(33_000)));
+        assert!(!fx_frame_covers_notify(false, Some(t0), at(33_000)));
+        assert!(!fx_frame_covers_notify(true, None, t0));
+        assert!(!fx_frame_covers_notify(true, Some(t0), at(100_000)));
     }
 }

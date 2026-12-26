@@ -2,10 +2,12 @@ use crate::platform::{format_hms_parts, set_window_under_cursor_topmost};
 use crate::state::RecorderStore;
 use crate::ui::components::tooltip_view;
 use crate::ui::display::render_rolling_timecode;
-use crate::ui::fx::{DigitRoller, paint_compact_bottom_ribbon};
+use crate::ui::fx::{
+    DigitRoller, fx_frame_covers_notify, fx_frame_due, paint_compact_bottom_ribbon,
+};
 use crate::ui::icons::{ICON_ALERT, ICON_EXPAND, ICON_PIN, ICON_PIN_OFF, icon};
 use crate::ui::motion::{
-    DURATION_COMPACT_FLASH_MS, FX_FRAME_INTERVAL_MS, MeterBallistics, recording_pulse_animation,
+    DURATION_COMPACT_FLASH_MS, MeterBallistics, recording_pulse_animation,
 };
 use crate::ui::tokens::{
     OLED_ACCENT, OLED_HAIRLINE, OLED_SEG_AMBER, OLED_SEG_NOMINAL, OLED_SEG_OFF, OLED_SEG_SUCCESS,
@@ -14,8 +16,8 @@ use crate::ui::tokens::{
 };
 use crate::ui::{RecorderUiPhase, recorder_ui_phase};
 use gpui::{
-    AnimationExt as _, Context, Entity, FontWeight, Render, Role, Subscription, Task, Window,
-    WindowControlArea, canvas, div, prelude::*, px, rgb, rgba,
+    AnimationExt as _, Context, Entity, FontWeight, Render, Role, Subscription, Task, WeakEntity,
+    Window, WindowControlArea, canvas, div, prelude::*, px, rgb, rgba,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -40,7 +42,7 @@ pub struct CompactRecorderView {
     window_visible: Rc<Cell<bool>>,
     last_meter_tick: Option<Instant>,
     last_render_at: Option<Instant>,
-    _fx_task: Option<Task<()>>,
+    fx_frame_pending: bool,
     _bounds_sub: Subscription,
     _save_pos_task: Option<Task<()>>,
     _store_sub: Subscription,
@@ -107,6 +109,12 @@ impl CompactRecorderView {
                 }
             }
             this.last_save_seq = cur_save_seq;
+            if next_phase == RecorderUiPhase::Recording
+                && prev_phase == next_phase
+                && fx_frame_covers_notify(this.fx_frame_pending, this.last_render_at, now)
+            {
+                return;
+            }
             cx.notify();
         });
         let bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
@@ -140,67 +148,44 @@ impl CompactRecorderView {
             window_visible,
             last_meter_tick: None,
             last_render_at: None,
-            _fx_task: None,
+            fx_frame_pending: false,
             _bounds_sub: bounds_sub,
             _save_pos_task: None,
             _store_sub: store_sub,
         }
     }
 
-    fn ensure_fx_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self._fx_task.is_some() {
+    /// 跟随显示器垂直同步请求下一动画帧（<=60fps 门限），由 render 按需续订；无动效时不再续订，待机零动画帧。
+    fn request_fx_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fx_frame_pending {
             return;
         }
-        let task = cx.spawn_in(window, async move |this, cx| {
-            loop {
-                let delay = this
-                    .read_with(cx, |view, _| {
-                        let target = Duration::from_millis(FX_FRAME_INTERVAL_MS);
-                        view.last_render_at
-                            .map(|at| target.saturating_sub(at.elapsed()).max(Duration::from_millis(2)))
-                            .unwrap_or(target)
-                    })
-                    .unwrap_or(Duration::from_millis(FX_FRAME_INTERVAL_MS));
+        self.fx_frame_pending = true;
+        Self::schedule_fx_frame(cx.entity().downgrade(), window);
+    }
 
-                cx.background_executor().timer(delay).await;
-
-                let keep_going = this
-                    .update_in(cx, |view, window, cx| {
-                        let visible = window.visibility().is_visible();
-                        view.window_visible.set(visible);
-                        if !visible {
-                            view._fx_task = None;
-                            return false;
-                        }
-                        let now = Instant::now();
-                        let reduce_motion = cx.reduce_motion();
-                        let is_rec = view.store.read(cx).is_recording();
-
-                        let flash_active = view.bottom_flash.is_some_and(|(_, started)| {
-                            now.saturating_duration_since(started)
-                                < Duration::from_millis(DURATION_COMPACT_FLASH_MS)
-                        });
-                        if !flash_active {
-                            view.bottom_flash = None;
-                        }
-                        view.digit_roller.prune_expired(now);
-                        let digits_active = view.digit_roller.is_active(now);
-
-                        let still_needed = !reduce_motion
-                            && (is_rec || flash_active || digits_active);
+    fn schedule_fx_frame(view: WeakEntity<Self>, window: &Window) {
+        window.on_next_frame(move |window, cx| {
+            let visible = window.visibility().is_visible();
+            let wait_more = view
+                .update(cx, |this, cx| {
+                    if !visible {
+                        this.fx_frame_pending = false;
+                        return false;
+                    }
+                    if fx_frame_due(this.last_render_at, Instant::now()) {
+                        this.fx_frame_pending = false;
                         cx.notify();
-                        if !still_needed {
-                            view._fx_task = None;
-                        }
-                        still_needed
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
+                        return false;
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            // 高刷新率屏幕：未到帧间隔时只顺延到下一次垂直同步，不触发重绘
+            if wait_more {
+                Self::schedule_fx_frame(view, window);
             }
         });
-        self._fx_task = Some(task);
     }
 }
 
@@ -296,6 +281,7 @@ impl Render for CompactRecorderView {
 
         let (hh, mm, ss) = format_hms_parts(elapsed);
         self.digit_roller.update(&hh, &mm, &ss, now, reduce_motion);
+        self.digit_roller.prune_expired(now);
         let timecode_snap = self.digit_roller.snapshot(now);
 
         let flash_state = self.bottom_flash.and_then(|(color_hex, started)| {
@@ -317,7 +303,7 @@ impl Render for CompactRecorderView {
             && !reduce_motion
             && (is_recording || flash_state.is_some() || self.digit_roller.is_active(now));
         if need_fx {
-            self.ensure_fx_task(window, cx);
+            self.request_fx_frame(window, cx);
         }
 
         let ribbon_level = self

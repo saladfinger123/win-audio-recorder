@@ -230,6 +230,8 @@ impl Palette {
         if t >= 1.0 {
             return to;
         }
+        // 背景经过中灰时，插值后的文字会与背景同色而消失；文字在中点直接换色以全程保持可读
+        let fg = |a: u32, b: u32| if t < 0.5 { a } else { b };
         Self {
             chassis_bg: lerp_rgb(from.chassis_bg, to.chassis_bg, t),
             panel_bg: lerp_rgb(from.panel_bg, to.panel_bg, t),
@@ -240,9 +242,9 @@ impl Palette {
             grid_line: lerp_rgb(from.grid_line, to.grid_line, t),
             bevel_highlight: lerp_rgba(from.bevel_highlight, to.bevel_highlight, t),
             bevel_shadow: lerp_rgba(from.bevel_shadow, to.bevel_shadow, t),
-            text_primary: lerp_rgb(from.text_primary, to.text_primary, t),
-            text_secondary: lerp_rgb(from.text_secondary, to.text_secondary, t),
-            text_muted: lerp_rgb(from.text_muted, to.text_muted, t),
+            text_primary: fg(from.text_primary, to.text_primary),
+            text_secondary: fg(from.text_secondary, to.text_secondary),
+            text_muted: fg(from.text_muted, to.text_muted),
             keycap_bg: lerp_rgb(from.keycap_bg, to.keycap_bg, t),
             keycap_border: lerp_rgb(from.keycap_border, to.keycap_border, t),
             accent: lerp_rgb(from.accent, to.accent, t),
@@ -250,29 +252,29 @@ impl Palette {
             accent_active: lerp_rgb(from.accent_active, to.accent_active, t),
             accent_tint: lerp_rgba(from.accent_tint, to.accent_tint, t),
             accent_border: lerp_rgba(from.accent_border, to.accent_border, t),
-            on_accent_fg: lerp_rgb(from.on_accent_fg, to.on_accent_fg, t),
-            accent_text: lerp_rgb(from.accent_text, to.accent_text, t),
-            hold_text: lerp_rgb(from.hold_text, to.hold_text, t),
+            on_accent_fg: fg(from.on_accent_fg, to.on_accent_fg),
+            accent_text: fg(from.accent_text, to.accent_text),
+            hold_text: fg(from.hold_text, to.hold_text),
             action_bg: lerp_rgb(from.action_bg, to.action_bg, t),
             action_hover: lerp_rgb(from.action_hover, to.action_hover, t),
             action_active: lerp_rgb(from.action_active, to.action_active, t),
-            action_fg: lerp_rgb(from.action_fg, to.action_fg, t),
-            action_fg_muted: lerp_rgb(from.action_fg_muted, to.action_fg_muted, t),
+            action_fg: fg(from.action_fg, to.action_fg),
+            action_fg_muted: fg(from.action_fg_muted, to.action_fg_muted),
             toggle_on: lerp_rgb(from.toggle_on, to.toggle_on, t),
             toggle_off: lerp_rgb(from.toggle_off, to.toggle_off, t),
             toggle_thumb: lerp_rgb(from.toggle_thumb, to.toggle_thumb, t),
-            success_fg: lerp_rgb(from.success_fg, to.success_fg, t),
+            success_fg: fg(from.success_fg, to.success_fg),
             success_bg: lerp_rgb(from.success_bg, to.success_bg, t),
             success_border: lerp_rgb(from.success_border, to.success_border, t),
             warn_bg: lerp_rgb(from.warn_bg, to.warn_bg, t),
             warn_border: lerp_rgb(from.warn_border, to.warn_border, t),
-            warn_fg: lerp_rgb(from.warn_fg, to.warn_fg, t),
+            warn_fg: fg(from.warn_fg, to.warn_fg),
             err_bg: lerp_rgb(from.err_bg, to.err_bg, t),
             err_border: lerp_rgba(from.err_border, to.err_border, t),
-            err_fg: lerp_rgb(from.err_fg, to.err_fg, t),
+            err_fg: fg(from.err_fg, to.err_fg),
             tooltip_bg: lerp_rgb(from.tooltip_bg, to.tooltip_bg, t),
             tooltip_border: lerp_rgb(from.tooltip_border, to.tooltip_border, t),
-            tooltip_fg: lerp_rgb(from.tooltip_fg, to.tooltip_fg, t),
+            tooltip_fg: fg(from.tooltip_fg, to.tooltip_fg),
         }
     }
 }

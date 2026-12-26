@@ -23,7 +23,7 @@ use components::{
 use display::{MicChannelState, render_oled_viewport};
 use fx::{
     DeckHaloRenderState, DigitRoller, FxEventKind, FxEventTimeline, OledWaveformRenderState,
-    SparkSystem, WaveformFxState, paint_animated_checkmark, paint_deck_halo, paint_theme_sweep,
+    SparkSystem, WaveformFxState, fx_frame_covers_notify, fx_frame_due, paint_animated_checkmark, paint_deck_halo, paint_theme_sweep,
     should_request_fx_frame, stagger_row_motion,
 };
 use icons::{
@@ -35,7 +35,7 @@ use motion::{
     DURATION_BOOT_MS, DURATION_CHEVRON_MS, DURATION_DISCARD_FADE_MS, DURATION_FREEZE_MS,
     DURATION_HALO_RETRACT_MS, DURATION_IGNITION_RING_DELAY_MS, DURATION_IGNITION_RING_MS,
     DURATION_IGNITION_WAVE_MS, DURATION_PANEL_MS, DURATION_SAVE_CONVERGE_MS,
-    DURATION_SAVED_FEEDBACK_MS, DURATION_THEME_MS, FX_FRAME_INTERVAL_MS, MeterBallistics,
+    DURATION_SAVED_FEEDBACK_MS, DURATION_THEME_MS, MeterBallistics,
     ease_in_out_cubic, ease_out_back, ease_out_cubic, enter_animation, recording_pulse_animation,
     spring_morph, spring_tactile,
 };
@@ -50,8 +50,8 @@ pub use icons::EmbeddedAssets;
 
 use gpui::{
     AnimationExt as _, Bounds, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
-    PathPromptOptions, Pixels, Render, Role, SharedString, SpringAnimation, Subscription, Task,
-    Transformation, Window, canvas, div, percentage, prelude::*, px, rgb, rgba, size, svg,
+    PathPromptOptions, Pixels, Render, Role, SharedString, SpringAnimation, Subscription,
+    Transformation, WeakEntity, Window, canvas, div, percentage, prelude::*, px, rgb, rgba, size, svg,
 };
 use std::cell::Cell;
 use std::path::Path;
@@ -148,7 +148,7 @@ pub struct RecorderView {
     last_visual_tick: Option<Instant>,
     last_render_at: Option<Instant>,
     last_auto_height: Rc<Cell<Option<f32>>>,
-    _fx_task: Option<Task<()>>,
+    fx_frame_pending: bool,
     _store_sub: Subscription,
 }
 
@@ -289,6 +289,13 @@ impl RecorderView {
                 this.last_theme = cur_theme;
             }
 
+            // 录音中 33ms 轮询若已有动画帧排队则交由该帧统一重绘，避免两路节拍错相造成抖动与多余绘制
+            if next_phase == RecorderUiPhase::Recording
+                && prev_phase == next_phase
+                && fx_frame_covers_notify(this.fx_frame_pending, this.last_render_at, now)
+            {
+                return;
+            }
             cx.notify();
         });
 
@@ -318,88 +325,42 @@ impl RecorderView {
             last_visual_tick: None,
             last_render_at: None,
             last_auto_height: Rc::new(Cell::new(None)),
-            _fx_task: None,
+            fx_frame_pending: false,
             _store_sub: store_sub,
         }
     }
 
-    /// 统一帧率受限（<=60fps）动效与收敛调度器：
-    /// 驱动开机/点火/录音声控/封存/保存/主题过渡；全部收敛或窗口隐藏后立即退出，待机零动画帧。
-    fn ensure_fx_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self._fx_task.is_some() {
+    /// 跟随显示器垂直同步请求下一动画帧（<=60fps 门限），由 render 按需续订；无动效时不再续订，待机零动画帧。
+    fn request_fx_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fx_frame_pending {
             return;
         }
-        let task = cx.spawn_in(window, async move |this, cx| {
-            loop {
-                let delay = this
-                    .read_with(cx, |view, _| {
-                        let target = Duration::from_millis(FX_FRAME_INTERVAL_MS);
-                        view.last_render_at
-                            .map(|at| target.saturating_sub(at.elapsed()).max(Duration::from_millis(2)))
-                            .unwrap_or(target)
-                    })
-                    .unwrap_or(Duration::from_millis(FX_FRAME_INTERVAL_MS));
+        self.fx_frame_pending = true;
+        Self::schedule_fx_frame(cx.entity().downgrade(), window);
+    }
 
-                cx.background_executor().timer(delay).await;
-
-                let keep_going = this
-                    .update_in(cx, |view, window, cx| {
-                        let visible = window.visibility().is_visible();
-                        view.window_visible.set(visible);
-                        if !visible {
-                            view._fx_task = None;
-                            return false;
-                        }
-                        let now = Instant::now();
-                        let reduce_motion = cx.reduce_motion();
-                        let (is_rec, saved_animating) = {
-                            let s = view.store.read(cx);
-                            let anim = s.last_saved_at.is_some_and(|at| {
-                                at.elapsed() < Duration::from_millis(DURATION_SAVED_FEEDBACK_MS + 60)
-                            });
-                            (s.is_recording(), anim)
-                        };
-
-                        let theme_active = view.theme_transition.is_some_and(|(_, started)| {
-                            started.elapsed() < Duration::from_millis(DURATION_THEME_MS)
-                        });
-                        if !theme_active {
-                            view.theme_transition = None;
-                        }
-
-                        let (save_ended, discard_ended) = view.fx_timeline.prune_expired(now);
-                        if (save_ended || discard_ended) && !is_rec && !view.store.read(cx).has_pending() {
-                            view.waveform_fx.clear_idle();
-                        }
-                        view.digit_roller.prune_expired(now);
-
-                        let meters_settling = !is_rec
-                            && (!view.sys_meter.is_settled() || !view.mic_meter.is_settled());
-                        let still_needed = should_request_fx_frame(
-                            visible,
-                            is_rec,
-                            reduce_motion,
-                            view.fx_timeline.is_any_active(now),
-                            view.sparks.is_active(),
-                            theme_active,
-                            meters_settling,
-                            saved_animating,
-                            view.digit_roller.is_active(now),
-                        );
-
+    fn schedule_fx_frame(view: WeakEntity<Self>, window: &Window) {
+        window.on_next_frame(move |window, cx| {
+            let visible = window.visibility().is_visible();
+            let wait_more = view
+                .update(cx, |this, cx| {
+                    if !visible {
+                        this.fx_frame_pending = false;
+                        return false;
+                    }
+                    if fx_frame_due(this.last_render_at, Instant::now()) {
+                        this.fx_frame_pending = false;
                         cx.notify();
-                        if !still_needed {
-                            view._fx_task = None;
-                        }
-                        still_needed
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
+                        return false;
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            // 高刷新率屏幕：未到帧间隔时只顺延到下一次垂直同步，不触发重绘
+            if wait_more {
+                Self::schedule_fx_frame(view, window);
             }
         });
-        self._fx_task = Some(task);
     }
 
     fn resolved_palette(&mut self, theme: ThemeMode, reduce_motion: bool) -> Palette {
@@ -667,6 +628,7 @@ impl Render for RecorderView {
 
         let (hh, mm, ss) = format_hms_parts(elapsed_secs);
         self.digit_roller.update(&hh, &mm, &ss, now, reduce_motion);
+        self.digit_roller.prune_expired(now);
         let timecode_snap = self.digit_roller.snapshot(now);
 
         let boot_t = self.fx_timeline.progress(FxEventKind::Boot, now, DURATION_BOOT_MS);
@@ -756,7 +718,7 @@ impl Render for RecorderView {
             self.digit_roller.is_active(now),
         );
         if need_fx_loop {
-            self.ensure_fx_task(window, cx);
+            self.request_fx_frame(window, cx);
         }
 
         // 合并当前阶段告警（设备缺失警告永不隐藏在折叠区里）
