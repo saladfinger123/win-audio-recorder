@@ -249,6 +249,7 @@ unsafe fn add_or_update_tray_icon(hwnd: HWND, ctx: &TrayWindowCtx, is_add: bool)
             meeting_reminder_enabled: true,
             startup_enabled: false,
             available_update_version: None,
+            orphan_count: 0,
         });
 
     let icon = match state.phase {
@@ -309,7 +310,12 @@ fn format_tray_tooltip(state: &TrayVisualState) -> String {
             format!("Win Audio Recorder v{APP_VERSION} — 待确认保存录音")
         }
         TrayRecordingPhase::Idle => {
-            if let Some(ver) = state.available_update_version.as_deref() {
+            if state.orphan_count > 0 {
+                format!(
+                    "Win Audio Recorder v{APP_VERSION} — 有 {} 条未保存录音待恢复",
+                    state.orphan_count
+                )
+            } else if let Some(ver) = state.available_update_version.as_deref() {
                 format!("Win Audio Recorder v{APP_VERSION} — 有新版本 v{ver}")
             } else if state.meeting_reminder_enabled {
                 format!("Win Audio Recorder v{APP_VERSION} — 待机（会议提醒已开启）")
@@ -330,6 +336,7 @@ unsafe fn show_context_menu(hwnd: HWND, ctx: &TrayWindowCtx) {
             meeting_reminder_enabled: true,
             startup_enabled: false,
             available_update_version: None,
+            orphan_count: 0,
         });
 
     unsafe {
@@ -514,16 +521,28 @@ mod tests {
             meeting_reminder_enabled: true,
             startup_enabled: false,
             available_update_version: None,
+            orphan_count: 0,
         };
         let idle_tip = format_tray_tooltip(&idle);
         assert!(idle_tip.contains("会议提醒已开启"));
         assert!(idle_tip.contains(&format!("v{APP_VERSION}")));
+
+        let with_orphans = TrayVisualState {
+            phase: TrayRecordingPhase::Idle,
+            meeting_reminder_enabled: true,
+            startup_enabled: false,
+            available_update_version: Some("1.4.0".to_string()),
+            orphan_count: 2,
+        };
+        let orphan_tip = format_tray_tooltip(&with_orphans);
+        assert!(orphan_tip.contains("有 2 条未保存录音待恢复"));
 
         let with_update = TrayVisualState {
             phase: TrayRecordingPhase::Idle,
             meeting_reminder_enabled: true,
             startup_enabled: false,
             available_update_version: Some("1.3.0".to_string()),
+            orphan_count: 0,
         };
         let update_tip = format_tray_tooltip(&with_update);
         assert!(update_tip.contains("有新版本 v1.3.0"));
@@ -533,6 +552,7 @@ mod tests {
             meeting_reminder_enabled: true,
             startup_enabled: false,
             available_update_version: Some("1.3.0".to_string()),
+            orphan_count: 0,
         };
         let rec_tip = format_tray_tooltip(&rec);
         assert!(rec_tip.contains("00:02:05"));
@@ -549,6 +569,7 @@ mod tests {
                 meeting_reminder_enabled: true,
                 startup_enabled: false,
                 available_update_version: None,
+                orphan_count: 0,
             },
             tx,
             None,

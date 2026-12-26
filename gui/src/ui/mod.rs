@@ -7,9 +7,11 @@ pub(crate) mod tokens;
 
 use crate::audio::{AudioDeviceInfo, OutputFormat, RecordingResult};
 use crate::platform::{
-    format_hms, format_size, open_and_select_file, open_folder, open_url,
+    OrphanRecordingInfo, format_hms, format_size, open_and_select_file, open_folder, open_url,
 };
-use crate::state::{RecorderStore, ThemeMode, UpdateState};
+use crate::state::{
+    RecorderStore, SaveDirError, SaveErrorOrigin, ThemeMode, UpdateState,
+};
 use crate::updater::RELEASES_PAGE_URL;
 use compact::CompactRecorderView;
 use components::{
@@ -18,9 +20,10 @@ use components::{
 };
 use display::{MicChannelState, render_oled_viewport};
 use icons::{
-    ICON_BELL, ICON_BELL_OFF, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CLOSE,
-    ICON_COMPACT, ICON_COPY, ICON_DOWNLOAD, ICON_EXTERNAL, ICON_FOLDER, ICON_MIC, ICON_MIC_OFF,
-    ICON_MOON, ICON_REFRESH, ICON_SLIDERS, ICON_SPEAKER, ICON_SUN, ICON_TRASH, ICON_TRAY, icon,
+    ICON_ALERT, ICON_BELL, ICON_BELL_OFF, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP,
+    ICON_CLOSE, ICON_COMPACT, ICON_COPY, ICON_DOWNLOAD, ICON_EXTERNAL, ICON_FOLDER, ICON_MIC,
+    ICON_MIC_OFF, ICON_MOON, ICON_REFRESH, ICON_SLIDERS, ICON_SPEAKER, ICON_SUN, ICON_TRASH,
+    ICON_TRAY, icon,
 };
 use motion::{
     DURATION_PANEL_MS, DURATION_SAVED_FEEDBACK_MS, DURATION_STATE_MS, DURATION_THEME_MS,
@@ -29,8 +32,8 @@ use motion::{
 };
 use tokens::{
     OLED_SEG_AMBER, Palette, RADIUS_MD, RADIUS_SM, TEXT_ACTION, TEXT_BODY, TEXT_CAPTION,
-    TEXT_ENGRAVING, TEXT_HEADING, TEXT_LABEL, font_mono, font_ui, tactile_record_shadows,
-    tactile_well_shadows,
+    TEXT_ENGRAVING, TEXT_HEADING, TEXT_LABEL, focus_ring_shadows, font_mono, font_ui,
+    tactile_record_shadows, tactile_well_shadows,
 };
 
 pub use compact::{COMPACT_SCREEN_MARGIN, COMPACT_WINDOW_HEIGHT, COMPACT_WINDOW_WIDTH};
@@ -38,8 +41,8 @@ pub use icons::EmbeddedAssets;
 
 use gpui::{
     AnimationExt as _, Bounds, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
-    Pixels, Render, SharedString, SpringAnimation, Subscription, Task, Window, div, prelude::*, px,
-    rgb, rgba, size,
+    PathPromptOptions, Pixels, Render, Role, SharedString, SpringAnimation, Subscription, Task,
+    Window, div, prelude::*, px, rgb, rgba, size,
 };
 use std::cell::Cell;
 use std::path::Path;
@@ -56,6 +59,31 @@ const SCREEN_CHROME_MARGIN: f32 = 72.0;
 const AUTO_RESIZE_EPSILON: f32 = 1.0;
 const VIEWPORT_SYNC_EPSILON: f32 = 2.0;
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// B4：录音中或待保存确认态隐藏「发现新版本」横幅，避免中断与高度跳动（底部链接仍保留入口）。
+pub(crate) fn should_show_update_banner(
+    state: &UpdateState,
+    dismissed: bool,
+    is_recording: bool,
+    has_pending: bool,
+) -> bool {
+    if dismissed {
+        return false;
+    }
+    match state {
+        UpdateState::Available(_) => !is_recording && !has_pending,
+        UpdateState::Downloading { .. }
+        | UpdateState::ReadyToRestart { .. }
+        | UpdateState::Restarting { .. }
+        | UpdateState::Error { .. } => true,
+        UpdateState::Idle | UpdateState::Checking { .. } | UpdateState::UpToDate => false,
+    }
+}
+
+/// B5：仅当焦点位于窗口根容器本身（而非子控件）时，全局 Enter 才触发开始/保存录音。
+pub(crate) fn should_handle_global_enter(root_is_focused: bool) -> bool {
+    root_is_focused
+}
 
 /// 主窗口视图（绑定 App 级 RecorderStore，销毁主窗口或切换迷你模式均不丢失录音状态）。
 pub struct RecorderView {
@@ -229,17 +257,31 @@ impl RecorderView {
         }
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        // 忽略系统按键长按自动连发，防止按住 Esc 击穿双按保护或按住 Enter 保存后立即误开新录音
-        if event.is_held {
-            return;
-        }
+    fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let mods = &event.keystroke.modifiers;
         if mods.control || mods.alt || mods.platform {
             return;
         }
+        // B5：Tab / Shift+Tab 在主窗口交互控件间顺序切换焦点
+        if event.keystroke.key.as_str() == "tab" {
+            if mods.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        // 忽略系统按键长按自动连发，防止按住 Esc 击穿双按保护或按住 Enter 保存后立即误开新录音
+        if event.is_held {
+            return;
+        }
         match event.keystroke.key.as_str() {
             "enter" => {
+                // 若焦点停留在具体按钮/开关等子控件上，仅由该控件自身激活，不触发全局开始/保存录音
+                if !should_handle_global_enter(self.focus_handle.is_focused(window)) {
+                    return;
+                }
                 self.store.update(cx, |store, cx| {
                     if store.has_pending() {
                         store.confirm_save_pending(cx);
@@ -260,6 +302,7 @@ impl RecorderView {
                     if self.show_output_picker || self.show_input_picker {
                         self.show_output_picker = false;
                         self.show_input_picker = false;
+                        self.focus_handle.focus(window, cx);
                         cx.notify();
                     }
                     return;
@@ -309,9 +352,14 @@ impl Render for RecorderView {
             input_name,
             outputs,
             inputs,
-            selected_output_id,
-            selected_input_id,
+            preferred_output_id,
+            preferred_input_id,
             recordings_dir,
+            has_custom_save_dir,
+            orphan_recordings,
+            orphan_discard_armed,
+            discard_pending_armed,
+            save_dir_error,
             update_state,
             update_banner_dismissed,
             available_update_version,
@@ -367,9 +415,14 @@ impl Render for RecorderView {
                 store.current_input_name(),
                 store.devices.outputs.clone(),
                 store.devices.inputs.clone(),
-                store.selected_output_id.clone(),
-                store.selected_input_id.clone(),
+                store.preferred_output_id.clone(),
+                store.preferred_input_id.clone(),
                 store.recordings_dir.clone(),
+                store.has_custom_save_dir(),
+                store.orphan_recordings.clone(),
+                store.is_discard_orphans_armed(),
+                store.is_discard_pending_armed(),
+                store.save_dir_error.clone(),
                 store.update_state.clone(),
                 store.update_banner_dismissed,
                 store.available_update_version(),
@@ -443,20 +496,18 @@ impl Render for RecorderView {
             }
         }
 
-        let show_update_banner = !update_banner_dismissed
-            && matches!(
-                update_state,
-                UpdateState::Available(_)
-                    | UpdateState::Downloading { .. }
-                    | UpdateState::ReadyToRestart { .. }
-                    | UpdateState::Restarting { .. }
-                    | UpdateState::Error { .. }
-            );
+        let show_update_banner = should_show_update_banner(
+            &update_state,
+            update_banner_dismissed,
+            is_recording,
+            has_pending,
+        );
         let update_blocked_by_audio = is_recording || has_pending;
 
         div()
             .id("recorder-root")
             .track_focus(&self.focus_handle)
+            .tab_stop(false)
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
             .flex()
@@ -490,7 +541,16 @@ impl Render for RecorderView {
                                 has_saved,
                                 cx,
                             ))
-                            // 1.5 新版本提醒与一键更新状态横幅
+                            // 1.2 启动发现的未保存遗留录音恢复条（A1 / A7）
+                            .when(!orphan_recordings.is_empty(), |el| {
+                                el.child(self.render_orphan_recovery_banner(
+                                    p,
+                                    &orphan_recordings,
+                                    orphan_discard_armed,
+                                    cx,
+                                ))
+                            })
+                            // 1.5 新版本提醒与一键更新状态横幅（录音中/待保存态隐藏 Available 横幅）
                             .when(show_update_banner, |el| {
                                 el.child(self.render_update_banner(
                                     p,
@@ -519,6 +579,7 @@ impl Render for RecorderView {
                                 p,
                                 is_recording,
                                 pending_save.as_ref(),
+                                discard_pending_armed,
                                 has_saved,
                                 saved_recently,
                                 cx,
@@ -526,6 +587,9 @@ impl Render for RecorderView {
                             // 4. 重要告警与错误条（常驻可见，永不隐藏在折叠面板内）
                             .when(!visible_warnings.is_empty(), |el| {
                                 el.child(render_warning_strip(p, &visible_warnings))
+                            })
+                            .when_some(save_dir_error.as_ref(), |el, err| {
+                                el.child(self.render_save_dir_error_strip(p, err, cx))
                             })
                             .when_some(error_message, |el, msg| {
                                 el.child(render_error_strip(p, msg))
@@ -552,9 +616,10 @@ impl Render for RecorderView {
                                 &input_name,
                                 &outputs,
                                 &inputs,
-                                selected_output_id.as_deref(),
-                                selected_input_id.as_deref(),
+                                preferred_output_id.as_deref(),
+                                preferred_input_id.as_deref(),
                                 &recordings_dir,
+                                has_custom_save_dir,
                                 cx,
                             ))
                             // 7. 底部机身丝印铭牌与版本号/更新检查入口
@@ -574,6 +639,288 @@ impl Render for RecorderView {
 // ============================================================================
 
 impl RecorderView {
+    /// A1：启动时发现的未保存遗留录音恢复横幅（显示数量与总大小、一键全部保存、二次点击确认丢弃）。
+    fn render_orphan_recovery_banner(
+        &self,
+        p: Palette,
+        orphans: &[OrphanRecordingInfo],
+        discard_armed: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let count = orphans.len();
+        let total_size: u64 = orphans.iter().map(|o| o.size_bytes).sum();
+        let summary = format!(
+            "发现 {count} 条未保存录音（共 {}），可立即恢复至保存目录",
+            format_size(total_size)
+        );
+        div()
+            .id("orphan-recovery-banner")
+            .rounded(px(RADIUS_MD))
+            .bg(rgb(p.warn_bg))
+            .border_1()
+            .border_color(rgb(p.warn_border))
+            .px_3()
+            .py_2p5()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(icon(ICON_ALERT, 14.0, p.warn_fg))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font(font_ui(FontWeight::SEMIBOLD))
+                            .text_size(px(TEXT_BODY))
+                            .text_color(rgb(p.warn_fg))
+                            .child(summary),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .id("btn-orphan-save-all")
+                            .role(Role::Button)
+                            .aria_label("全部保存未恢复的录音")
+                            .tab_index(0)
+                            .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
+                            .flex_1()
+                            .h(px(30.0))
+                            .px_2p5()
+                            .rounded(px(RADIUS_SM))
+                            .bg(rgb(p.accent))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_1()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(p.accent_hover)))
+                            .active(move |s| s.bg(rgb(p.accent_active)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.store.update(cx, |s, cx| s.save_all_orphans(cx));
+                                this.focus_handle.focus(window, cx);
+                            }))
+                            .child(icon(ICON_CHECK, 13.0, p.on_accent_fg))
+                            .child(
+                                div()
+                                    .font(font_ui(FontWeight::SEMIBOLD))
+                                    .text_size(px(TEXT_LABEL))
+                                    .text_color(rgb(p.on_accent_fg))
+                                    .child("全部保存"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-orphan-discard")
+                            .role(Role::Button)
+                            .aria_label(if discard_armed {
+                                "再次点击确认丢弃未保存录音"
+                            } else {
+                                "丢弃未保存录音"
+                            })
+                            .tab_index(0)
+                            .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
+                            .h(px(30.0))
+                            .px_2p5()
+                            .rounded(px(RADIUS_SM))
+                            .bg(if discard_armed {
+                                rgb(p.err_bg)
+                            } else {
+                                rgb(p.chassis_bg)
+                            })
+                            .border_1()
+                            .border_color(if discard_armed {
+                                rgba(p.err_border)
+                            } else {
+                                rgb(p.grid_line).into()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_1()
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(if discard_armed {
+                                    rgb(p.err_bg)
+                                } else {
+                                    rgb(p.panel_hover)
+                                })
+                            })
+                            .active(move |s| s.bg(rgb(p.well_bg)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let was_armed = this.store.read(cx).is_discard_orphans_armed();
+                                this.store.update(cx, |s, cx| s.request_discard_orphans(cx));
+                                if was_armed {
+                                    this.focus_handle.focus(window, cx);
+                                }
+                            }))
+                            .child(icon(
+                                ICON_TRASH,
+                                12.5,
+                                if discard_armed {
+                                    p.err_fg
+                                } else {
+                                    p.text_secondary
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .font(font_ui(if discard_armed {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    }))
+                                    .text_size(px(TEXT_LABEL))
+                                    .text_color(if discard_armed {
+                                        rgb(p.err_fg)
+                                    } else {
+                                        rgb(p.text_secondary)
+                                    })
+                                    .child(if discard_armed {
+                                        "再次点击确认丢弃"
+                                    } else {
+                                        "丢弃"
+                                    }),
+                            ),
+                    ),
+            )
+    }
+
+    /// A8：自定义保存目录不可用时的错误条（明确保留暂存文件，提供重试与保存到默认目录两个显式操作）。
+    fn render_save_dir_error_strip(
+        &self,
+        p: Palette,
+        err: &SaveDirError,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let origin = err.origin;
+        let msg = format!(
+            "保存目录不可用（{}）：{}。暂存录音已完整保留，未静默切换目录。",
+            err.failed_dir.display(),
+            err.detail
+        );
+        div()
+            .id("save-dir-error-strip")
+            .px_3()
+            .py_2p5()
+            .rounded(px(RADIUS_MD))
+            .bg(rgb(p.err_bg))
+            .border_1()
+            .border_color(rgba(p.err_border))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_none()
+                            .mt(px(1.0))
+                            .font(font_mono(FontWeight::BOLD))
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(rgb(p.err_fg))
+                            .child("ERR"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font(font_ui(FontWeight::NORMAL))
+                            .text_size(px(TEXT_LABEL))
+                            .text_color(rgb(p.err_fg))
+                            .child(msg),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .id("btn-retry-save-dir")
+                            .role(Role::Button)
+                            .aria_label("重试保存到当前目录")
+                            .tab_index(0)
+                            .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
+                            .h(px(28.0))
+                            .px_2p5()
+                            .rounded(px(RADIUS_SM))
+                            .bg(rgb(p.chassis_bg))
+                            .border_1()
+                            .border_color(rgb(p.grid_line))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(p.panel_hover)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.store.update(cx, |s, cx| match origin {
+                                    SaveErrorOrigin::PendingSave => s.confirm_save_pending(cx),
+                                    SaveErrorOrigin::OrphanRecovery => s.save_all_orphans(cx),
+                                });
+                                this.focus_handle.focus(window, cx);
+                            }))
+                            .child(icon(ICON_REFRESH, 12.0, p.text_primary))
+                            .child(
+                                div()
+                                    .font(font_ui(FontWeight::MEDIUM))
+                                    .text_size(px(TEXT_LABEL))
+                                    .text_color(rgb(p.text_primary))
+                                    .child("重试保存"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-fallback-default-dir")
+                            .role(Role::Button)
+                            .aria_label("保存到默认目录 Documents\\Recordings")
+                            .tab_index(0)
+                            .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
+                            .h(px(28.0))
+                            .px_2p5()
+                            .rounded(px(RADIUS_SM))
+                            .bg(rgb(p.accent))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(p.accent_hover)))
+                            .active(move |s| s.bg(rgb(p.accent_active)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.store.update(cx, |s, cx| match origin {
+                                    SaveErrorOrigin::PendingSave => {
+                                        s.confirm_save_pending_to_default(cx)
+                                    }
+                                    SaveErrorOrigin::OrphanRecovery => {
+                                        s.save_all_orphans_to_default(cx)
+                                    }
+                                });
+                                this.focus_handle.focus(window, cx);
+                            }))
+                            .child(icon(ICON_FOLDER, 12.0, p.on_accent_fg))
+                            .child(
+                                div()
+                                    .font(font_ui(FontWeight::SEMIBOLD))
+                                    .text_size(px(TEXT_LABEL))
+                                    .text_color(rgb(p.on_accent_fg))
+                                    .child("保存到默认目录"),
+                            ),
+                    ),
+            )
+    }
+
     fn render_update_banner(
         &self,
         p: Palette,
@@ -624,7 +971,7 @@ impl RecorderView {
                                             .flex_none()
                                             .font(font_mono(FontWeight::BOLD))
                                             .text_size(px(TEXT_CAPTION))
-                                            .text_color(rgb(p.accent))
+                                            .text_color(rgb(p.accent_text))
                                             .child(format!("NEW v{}", release.version)),
                                     )
                                     .child(
@@ -645,6 +992,10 @@ impl RecorderView {
                             .child(
                                 div()
                                     .id("btn-update-banner-close")
+                                    .role(Role::Button)
+                                    .aria_label("收起更新提醒")
+                                    .tab_index(0)
+                                    .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
                                     .flex_none()
                                     .w(px(24.0))
                                     .h(px(24.0))
@@ -656,9 +1007,10 @@ impl RecorderView {
                                     .hover(move |s| s.bg(rgb(p.panel_hover)))
                                     .active(move |s| s.bg(rgb(p.well_bg)))
                                     .tooltip(tooltip_view(p, "本次先收起提醒"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.store
                                             .update(cx, |s, cx| s.dismiss_update_banner(cx));
+                                        this.focus_handle.focus(window, cx);
                                     }))
                                     .child(icon(ICON_CLOSE, 13.0, p.text_secondary)),
                             ),
@@ -682,6 +1034,8 @@ impl RecorderView {
                             .child(
                                 div()
                                     .id("btn-update-now")
+                                    .role(Role::Button)
+                                    .aria_label("一键更新到新版本")
                                     .flex_1()
                                     .h(px(30.0))
                                     .px_2p5()
@@ -708,7 +1062,9 @@ impl RecorderView {
                                         ))
                                     })
                                     .when(!blocked_by_audio, |el| {
-                                        el.cursor_pointer()
+                                        el.tab_index(0)
+                                            .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
+                                            .cursor_pointer()
                                             .hover(move |s| s.bg(rgb(p.accent_hover)))
                                             .active(move |s| s.bg(rgb(p.accent_active)))
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -721,7 +1077,7 @@ impl RecorderView {
                                         if blocked_by_audio {
                                             p.text_muted
                                         } else {
-                                            0xFAF9F6
+                                            p.on_accent_fg
                                         },
                                     ))
                                     .child(
@@ -731,7 +1087,7 @@ impl RecorderView {
                                             .text_color(if blocked_by_audio {
                                                 rgb(p.text_muted)
                                             } else {
-                                                rgb(0xFAF9F6)
+                                                rgb(p.on_accent_fg)
                                             })
                                             .child(if blocked_by_audio {
                                                 "请先结束/保存录音"
@@ -743,6 +1099,10 @@ impl RecorderView {
                             .child(
                                 div()
                                     .id("btn-update-notes")
+                                    .role(Role::Button)
+                                    .aria_label("查看版本更新日志")
+                                    .tab_index(0)
+                                    .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
                                     .h(px(30.0))
                                     .px_2p5()
                                     .rounded(px(RADIUS_SM))
@@ -771,6 +1131,10 @@ impl RecorderView {
                             .child(
                                 div()
                                     .id("btn-update-skip")
+                                    .role(Role::Button)
+                                    .aria_label("跳过此版本更新")
+                                    .tab_index(0)
+                                    .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
                                     .h(px(30.0))
                                     .px_2p5()
                                     .rounded(px(RADIUS_SM))
@@ -784,11 +1148,12 @@ impl RecorderView {
                                     .hover(move |s| s.bg(rgb(p.panel_hover)))
                                     .active(move |s| s.bg(rgb(p.well_bg)))
                                     .tooltip(tooltip_view(p, "不再自动提醒此版本"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         let ver = skip_version.clone();
                                         this.store.update(cx, |s, cx| {
                                             s.ignore_update_version(ver, cx);
                                         });
+                                        this.focus_handle.focus(window, cx);
                                     }))
                                     .child(
                                         div()
@@ -869,6 +1234,10 @@ impl RecorderView {
                             .child(
                                 div()
                                     .id("btn-update-cancel")
+                                    .role(Role::Button)
+                                    .aria_label("取消下载更新")
+                                    .tab_index(0)
+                                    .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
                                     .h(px(28.0))
                                     .px_2p5()
                                     .rounded(px(RADIUS_SM))
@@ -944,6 +1313,8 @@ impl RecorderView {
                 .child(
                     div()
                         .id("btn-update-restart-now")
+                        .role(Role::Button)
+                        .aria_label("立即重启完成更新")
                         .flex_none()
                         .h(px(30.0))
                         .px_3()
@@ -964,7 +1335,9 @@ impl RecorderView {
                         .justify_center()
                         .when(blocked_by_audio, |el| el.opacity(0.6))
                         .when(!blocked_by_audio, |el| {
-                            el.cursor_pointer()
+                            el.tab_index(0)
+                                .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
+                                .cursor_pointer()
                                 .hover(move |s| s.bg(rgb(p.accent_hover)))
                                 .active(move |s| s.bg(rgb(p.accent_active)))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -979,7 +1352,7 @@ impl RecorderView {
                                 .text_color(if blocked_by_audio {
                                     rgb(p.text_muted)
                                 } else {
-                                    rgb(0xFAF9F6)
+                                    rgb(p.on_accent_fg)
                                 })
                                 .child("立即重启更新"),
                         ),
@@ -1046,6 +1419,10 @@ impl RecorderView {
                             .child(
                                 div()
                                     .id("btn-update-err-close")
+                                    .role(Role::Button)
+                                    .aria_label("关闭更新错误提示")
+                                    .tab_index(0)
+                                    .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
                                     .flex_none()
                                     .w(px(22.0))
                                     .h(px(22.0))
@@ -1055,9 +1432,10 @@ impl RecorderView {
                                     .justify_center()
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(rgba(p.accent_tint)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.store
                                             .update(cx, |s, cx| s.dismiss_update_banner(cx));
+                                        this.focus_handle.focus(window, cx);
                                     }))
                                     .child(icon(ICON_CLOSE, 12.5, p.err_fg)),
                             ),
@@ -1071,6 +1449,10 @@ impl RecorderView {
                                 el.child(
                                     div()
                                         .id("btn-update-open-fallback")
+                                        .role(Role::Button)
+                                        .aria_label("打开已下载更新文件")
+                                        .tab_index(0)
+                                        .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
                                         .h(px(28.0))
                                         .px_2p5()
                                         .rounded(px(RADIUS_SM))
@@ -1098,6 +1480,10 @@ impl RecorderView {
                             .child(
                                 div()
                                     .id("btn-update-retry")
+                                    .role(Role::Button)
+                                    .aria_label("重试更新")
+                                    .tab_index(0)
+                                    .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
                                     .h(px(28.0))
                                     .px_2p5()
                                     .rounded(px(RADIUS_SM))
@@ -1130,6 +1516,10 @@ impl RecorderView {
                             .child(
                                 div()
                                     .id("btn-update-manual-dl")
+                                    .role(Role::Button)
+                                    .aria_label("前往 GitHub 下载页面")
+                                    .tab_index(0)
+                                    .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
                                     .h(px(28.0))
                                     .px_2p5()
                                     .rounded(px(RADIUS_SM))
@@ -1173,17 +1563,20 @@ impl RecorderView {
             UpdateState::Checking { .. } => ("检查更新中…".to_string(), p.text_muted, false, false),
             UpdateState::UpToDate => ("已是最新".to_string(), p.success_fg, false, false),
             UpdateState::Downloading { .. } | UpdateState::Restarting { .. } => {
-                ("更新中…".to_string(), p.accent, false, false)
+                ("更新中…".to_string(), p.accent_text, false, false)
             }
-            UpdateState::ReadyToRestart { release, .. } => {
-                (format!("重启更新 v{}", release.version), p.accent, true, true)
-            }
+            UpdateState::ReadyToRestart { release, .. } => (
+                format!("重启更新 v{}", release.version),
+                p.accent_text,
+                true,
+                true,
+            ),
             UpdateState::Available(release) => {
-                (format!("↑ v{}", release.version), p.accent, true, true)
+                (format!("↑ v{}", release.version), p.accent_text, true, true)
             }
             UpdateState::Idle | UpdateState::Error { .. } => {
                 if let Some(ver) = available_version {
-                    (format!("↑ v{ver}"), p.accent, true, true)
+                    (format!("↑ v{ver}"), p.accent_text, true, true)
                 } else {
                     ("检查更新".to_string(), p.text_muted, true, false)
                 }
@@ -1224,6 +1617,12 @@ impl RecorderView {
                     .child(
                         div()
                             .id("btn-footer-check-update")
+                            .role(Role::Button)
+                            .aria_label(if reveal_instead_of_check {
+                                "显示新版本更新详情"
+                            } else {
+                                "检查应用更新"
+                            })
                             .px_1()
                             .py(px(1.0))
                             .rounded(px(3.0))
@@ -1235,7 +1634,9 @@ impl RecorderView {
                             .text_size(px(TEXT_ENGRAVING))
                             .text_color(rgb(action_color))
                             .when(clickable, |el| {
-                                el.cursor_pointer()
+                                el.tab_index(0)
+                                    .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
+                                    .cursor_pointer()
                                     .hover(move |s| {
                                         s.bg(rgb(p.panel_bg)).text_color(rgb(p.text_primary))
                                     })
@@ -1316,9 +1717,9 @@ impl RecorderView {
                             .font(font_mono(FontWeight::BOLD))
                             .text_size(px(TEXT_LABEL))
                             .text_color(if is_recording {
-                                rgb(p.accent)
+                                rgb(p.accent_text)
                             } else if has_pending {
-                                rgb(OLED_SEG_AMBER)
+                                rgb(p.hold_text)
                             } else {
                                 rgb(p.text_primary)
                             })
@@ -1347,6 +1748,10 @@ impl RecorderView {
                     .child(
                         div()
                             .id("btn-enter-compact")
+                            .role(Role::Button)
+                            .aria_label("切换至迷你置顶控制条")
+                            .tab_index(0)
+                            .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
                             .w(px(30.0))
                             .h(px(28.0))
                             .rounded(px(RADIUS_SM))
@@ -1369,6 +1774,10 @@ impl RecorderView {
                     .child(
                         div()
                             .id("btn-theme-toggle")
+                            .role(Role::Button)
+                            .aria_label(theme_tip)
+                            .tab_index(0)
+                            .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
                             .w(px(30.0))
                             .h(px(28.0))
                             .rounded(px(RADIUS_SM))
@@ -1391,6 +1800,8 @@ impl RecorderView {
                     .child(
                         div()
                             .id("btn-refresh-devices")
+                            .role(Role::Button)
+                            .aria_label("刷新音频设备列表")
                             .h(px(28.0))
                             .px_2()
                             .rounded(px(RADIUS_SM))
@@ -1402,7 +1813,9 @@ impl RecorderView {
                             .gap_1()
                             .when(is_recording, |el| el.opacity(0.45))
                             .when(!is_recording, |el| {
-                                el.cursor_pointer()
+                                el.tab_index(0)
+                                    .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
+                                    .cursor_pointer()
                                     .hover(move |s| s.bg(rgb(p.panel_hover)))
                                     .active(move |s| s.bg(rgb(p.well_bg)))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1442,6 +1855,10 @@ impl RecorderView {
                     .child(
                         div()
                             .id("btn-hide-to-tray")
+                            .role(Role::Button)
+                            .aria_label("收起到系统托盘")
+                            .tab_index(0)
+                            .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
                             .h(px(28.0))
                             .px_2()
                             .rounded(px(RADIUS_SM))
@@ -1471,18 +1888,20 @@ impl RecorderView {
     }
 
     /// 统一主操作台（保持约 86px 恒定高度，避免待机/录音/待保存切换时窗口剧烈跳动）。
+    #[allow(clippy::too_many_arguments)]
     fn render_primary_deck(
         &self,
         p: Palette,
         is_recording: bool,
         pending: Option<&RecordingResult>,
+        discard_armed: bool,
         has_saved: bool,
         saved_recently: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         if let Some(res) = pending {
             return self
-                .render_pending_save_in_place(p, res, cx)
+                .render_pending_save_in_place(p, res, discard_armed, cx)
                 .into_any_element();
         }
 
@@ -1549,6 +1968,14 @@ impl RecorderView {
                     .child(
                         div()
                             .id("btn-primary-transport")
+                            .role(Role::Button)
+                            .aria_label(if is_recording {
+                                "停止录音"
+                            } else {
+                                "开始录音"
+                            })
+                            .tab_index(0)
+                            .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
                             .rounded_full()
                             .bg(rgb(p.accent))
                             .shadow(tactile_record_shadows(pressed))
@@ -1591,8 +2018,9 @@ impl RecorderView {
                                     }
                                 }),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.record_pressed = false;
+                                let was_rec = this.store.read(cx).is_recording();
                                 this.store.update(cx, |s, cx| {
                                     if s.is_recording() {
                                         s.stop_recording(cx);
@@ -1600,6 +2028,9 @@ impl RecorderView {
                                         s.start_recording(cx);
                                     }
                                 });
+                                if was_rec {
+                                    this.focus_handle.focus(window, cx);
+                                }
                             }))
                             // 按压下沉 1.5px + 微缩至 ~0.97 弹簧反馈
                             .with_spring(
@@ -1650,7 +2081,7 @@ impl RecorderView {
                             .font(font_ui(FontWeight::NORMAL))
                             .text_size(px(TEXT_BODY))
                             .text_color(if is_recording {
-                                rgb(p.accent)
+                                rgb(p.accent_text)
                             } else if saved_recently {
                                 rgb(p.success_fg)
                             } else {
@@ -1662,11 +2093,12 @@ impl RecorderView {
             .into_any_element()
     }
 
-    /// 停录后原位切换为保存确认控制台（同高度，避免主操作区下方突兀插卡跳动，且含防连点保护）。
+    /// 停录后原位切换为保存确认控制台（同高度，避免主操作区下方突兀插卡跳动，且含防连点保护与长录音二次确认删除）。
     fn render_pending_save_in_place(
         &self,
         p: Palette,
         res: &RecordingResult,
+        discard_armed: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         div()
@@ -1726,7 +2158,7 @@ impl RecorderView {
                             )),
                     ),
             )
-            // 底行：高辨识度「保存录音 (ENTER)」主按钮 + 低强调「不保存」按钮
+            // 底行：高辨识度「保存录音 (ENTER)」主按钮 + 防误删「不保存」按钮（>=30s 二次点击确认）
             .child(
                 div()
                     .flex()
@@ -1735,6 +2167,10 @@ impl RecorderView {
                     .child(
                         div()
                             .id("btn-confirm-save")
+                            .role(Role::Button)
+                            .aria_label("保存录音")
+                            .tab_index(0)
+                            .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
                             .flex_1()
                             .h(px(38.0))
                             .px_3p5()
@@ -1747,18 +2183,21 @@ impl RecorderView {
                             .cursor_pointer()
                             .hover(move |s| s.bg(rgb(p.accent_hover)))
                             .active(move |s| s.bg(rgb(p.accent_active)))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 if this.store.read(cx).is_pending_action_guarded() {
                                     return;
                                 }
                                 this.store.update(cx, |s, cx| s.confirm_save_pending(cx));
+                                if !this.store.read(cx).has_pending() {
+                                    this.focus_handle.focus(window, cx);
+                                }
                             }))
-                            .child(icon(ICON_CHECK, 15.0, 0xFAF9F6))
+                            .child(icon(ICON_CHECK, 15.0, p.on_accent_fg))
                             .child(
                                 div()
                                     .font(font_ui(FontWeight::SEMIBOLD))
                                     .text_size(px(TEXT_ACTION))
-                                    .text_color(rgb(0xFAF9F6))
+                                    .text_color(rgb(p.on_accent_fg))
                                     .child("保存录音"),
                             )
                             .child(
@@ -1767,46 +2206,96 @@ impl RecorderView {
                                     .px_1p5()
                                     .py(px(1.5))
                                     .rounded(px(3.0))
-                                    .bg(rgba(0x00000028))
+                                    .bg(rgba(0xFFFFFF40))
                                     .font(font_mono(FontWeight::SEMIBOLD))
                                     .text_size(px(10.0))
-                                    .text_color(rgb(0xFAF9F6))
+                                    .text_color(rgb(p.on_accent_fg))
                                     .child("ENTER"),
                             ),
                     )
                     .child(
                         div()
                             .id("btn-discard-recording")
+                            .role(Role::Button)
+                            .aria_label(if discard_armed {
+                                "再次点击确认删除录音"
+                            } else {
+                                "不保存并放弃本次录音"
+                            })
+                            .tab_index(0)
+                            .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
                             .h(px(38.0))
                             .px_3p5()
                             .rounded(px(RADIUS_SM))
-                            .bg(rgb(p.chassis_bg))
+                            .bg(if discard_armed {
+                                rgb(p.err_bg)
+                            } else {
+                                rgb(p.chassis_bg)
+                            })
                             .border_1()
-                            .border_color(rgb(p.grid_line))
+                            .border_color(if discard_armed {
+                                rgba(p.err_border)
+                            } else {
+                                rgb(p.grid_line).into()
+                            })
                             .flex()
                             .items_center()
                             .justify_center()
                             .gap_1p5()
                             .cursor_pointer()
                             .hover(move |s| {
-                                s.bg(rgba(p.accent_tint))
-                                    .border_color(rgba(p.accent_border))
+                                s.bg(if discard_armed {
+                                    rgb(p.err_bg)
+                                } else {
+                                    rgba(p.accent_tint).into()
+                                })
+                                .border_color(rgba(p.accent_border))
                             })
                             .active(move |s| s.bg(rgb(p.well_bg)))
-                            .tooltip(tooltip_view(p, "放弃本次暂存录音（不写入保存目录）"))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .tooltip(tooltip_view(
+                                p,
+                                if discard_armed {
+                                    "3 秒内再次点击将永久删除本次暂存录音"
+                                } else {
+                                    "放弃本次暂存录音（不写入保存目录）"
+                                },
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 if this.store.read(cx).is_pending_action_guarded() {
                                     return;
                                 }
-                                this.store.update(cx, |s, cx| s.discard_pending(cx));
+                                this.store.update(cx, |s, cx| s.request_discard_pending(cx));
+                                if !this.store.read(cx).has_pending() {
+                                    this.focus_handle.focus(window, cx);
+                                }
                             }))
-                            .child(icon(ICON_TRASH, 14.0, p.text_secondary))
+                            .child(icon(
+                                ICON_TRASH,
+                                14.0,
+                                if discard_armed {
+                                    p.err_fg
+                                } else {
+                                    p.text_secondary
+                                },
+                            ))
                             .child(
                                 div()
-                                    .font(font_ui(FontWeight::NORMAL))
+                                    .font(font_ui(if discard_armed {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    }))
                                     .text_size(px(TEXT_BODY))
-                                    .text_color(rgb(p.text_secondary))
-                                    .child("不保存"),
+                                    .text_color(if discard_armed {
+                                        rgb(p.err_fg)
+                                    } else {
+                                        rgb(p.text_secondary)
+                                    })
+                                    .child(if discard_armed {
+                                        "再次点击确认删除"
+                                    } else {
+                                        "不保存"
+                                    }),
                             ),
                     ),
             )
@@ -1921,6 +2410,10 @@ impl RecorderView {
                             .child(
                                 div()
                                     .id("btn-reveal-file")
+                                    .role(Role::Button)
+                                    .aria_label("在资源管理器中定位已保存录音")
+                                    .tab_index(0)
+                                    .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
                                     .h(px(28.0))
                                     .px_2p5()
                                     .rounded(px(RADIUS_SM))
@@ -1949,6 +2442,10 @@ impl RecorderView {
                             .child(
                                 div()
                                     .id("btn-copy-path")
+                                    .role(Role::Button)
+                                    .aria_label("复制录音文件路径")
+                                    .tab_index(0)
+                                    .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
                                     .h(px(28.0))
                                     .px_2p5()
                                     .rounded(px(RADIUS_SM))
@@ -2007,9 +2504,10 @@ impl RecorderView {
         input_name: &str,
         outputs: &[AudioDeviceInfo],
         inputs: &[AudioDeviceInfo],
-        selected_output_id: Option<&str>,
-        selected_input_id: Option<&str>,
+        preferred_output_id: Option<&str>,
+        preferred_input_id: Option<&str>,
         recordings_dir: &Path,
+        has_custom_save_dir: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mic_on = include_mic && mic_available;
@@ -2028,6 +2526,14 @@ impl RecorderView {
             .child(
                 div()
                     .id("btn-toggle-routing")
+                    .role(Role::Button)
+                    .aria_label(if self.routing_expanded {
+                        "收起音频路由与输出设置"
+                    } else {
+                        "展开音频路由与输出设置"
+                    })
+                    .tab_index(0)
+                    .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
                     .h(px(38.0))
                     .px_1()
                     .rounded(px(RADIUS_SM))
@@ -2110,7 +2616,7 @@ impl RecorderView {
                                         .flex_none()
                                         .font(font_mono(FontWeight::SEMIBOLD))
                                         .text_size(px(10.5))
-                                        .text_color(rgb(p.accent))
+                                        .text_color(rgb(p.accent_text))
                                         .child("LOCKED"),
                                 )
                             })
@@ -2145,7 +2651,7 @@ impl RecorderView {
                             is_recording,
                             output_name,
                             outputs,
-                            selected_output_id,
+                            preferred_output_id,
                             cx,
                         ))
                         .child(self.render_input_row(
@@ -2155,12 +2661,12 @@ impl RecorderView {
                             include_mic,
                             input_name,
                             inputs,
-                            selected_input_id,
+                            preferred_input_id,
                             cx,
                         ))
                         .child(self.render_format_row(p, format, is_recording, cx))
                         .child(self.render_meeting_reminder_row(p, meeting_reminder_enabled, cx))
-                        .child(render_save_dir_row(p, recordings_dir)),
+                        .child(self.render_save_dir_row(p, recordings_dir, has_custom_save_dir, cx)),
                 )
             })
     }
@@ -2171,10 +2677,10 @@ impl RecorderView {
         is_recording: bool,
         current_name: &str,
         outputs: &[AudioDeviceInfo],
-        selected_id: Option<&str>,
+        preferred_id: Option<&str>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let can_expand = !is_recording && outputs.len() > 1;
+        let can_expand = !is_recording && (!outputs.is_empty() || preferred_id.is_some());
 
         div()
             .flex()
@@ -2206,6 +2712,8 @@ impl RecorderView {
                     .child(
                         div()
                             .id("btn-output-picker")
+                            .role(Role::Button)
+                            .aria_label(format!("选择系统输出设备，当前：{current_name}"))
                             .flex_1()
                             .min_w_0()
                             .h(px(30.0))
@@ -2224,7 +2732,9 @@ impl RecorderView {
                             .gap_1p5()
                             .tooltip(tooltip_view(p, current_name.to_string()))
                             .when(can_expand, |el| {
-                                el.cursor_pointer()
+                                el.tab_index(0)
+                                    .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
+                                    .cursor_pointer()
                                     .hover(move |s| s.border_color(rgb(p.text_secondary)))
                                     .active(move |s| s.bg(rgb(p.panel_hover)))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2262,7 +2772,7 @@ impl RecorderView {
                     ),
             )
             .when(self.show_output_picker && can_expand, |el| {
-                el.child(self.render_device_list(p, outputs, selected_id, true, cx))
+                el.child(self.render_device_list(p, outputs, preferred_id, true, cx))
             })
     }
 
@@ -2275,11 +2785,11 @@ impl RecorderView {
         include_mic: bool,
         current_name: &str,
         inputs: &[AudioDeviceInfo],
-        selected_id: Option<&str>,
+        preferred_id: Option<&str>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mic_on = include_mic && has_inputs;
-        let can_expand = !is_recording && mic_on && inputs.len() > 1;
+        let can_expand = !is_recording && mic_on && (!inputs.is_empty() || preferred_id.is_some());
 
         div()
             .border_t_1()
@@ -2328,6 +2838,8 @@ impl RecorderView {
                             .child(
                                 div()
                                     .id("btn-input-picker")
+                                    .role(Role::Button)
+                                    .aria_label(format!("选择麦克风设备，当前：{current_name}"))
                                     .flex_1()
                                     .min_w_0()
                                     .h(px(30.0))
@@ -2346,7 +2858,9 @@ impl RecorderView {
                                     .gap_1p5()
                                     .tooltip(tooltip_view(p, current_name.to_string()))
                                     .when(can_expand, |el| {
-                                        el.cursor_pointer()
+                                        el.tab_index(0)
+                                            .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
+                                            .cursor_pointer()
                                             .hover(move |s| s.border_color(rgb(p.text_secondary)))
                                             .active(move |s| s.bg(rgb(p.panel_hover)))
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2385,6 +2899,7 @@ impl RecorderView {
                             .child(hardware_toggle(
                                 p,
                                 "btn-toggle-mic",
+                                "开启或关闭麦克风混录",
                                 mic_on,
                                 !is_recording && has_inputs,
                                 cx.listener(|this, _, _, cx| {
@@ -2395,7 +2910,7 @@ impl RecorderView {
                     ),
             )
             .when(self.show_input_picker && can_expand, |el| {
-                el.child(self.render_device_list(p, inputs, selected_id, false, cx))
+                el.child(self.render_device_list(p, inputs, preferred_id, false, cx))
             })
     }
 
@@ -2515,6 +3030,7 @@ impl RecorderView {
                     .child(hardware_toggle(
                         p,
                         "btn-toggle-meeting-reminder",
+                        "开启或关闭会议开始自动提醒",
                         enabled,
                         true,
                         cx.listener(|this, _, _, cx| {
@@ -2529,10 +3045,17 @@ impl RecorderView {
         &self,
         p: Palette,
         list: &[AudioDeviceInfo],
-        selected_id: Option<&str>,
+        preferred_id: Option<&str>,
         is_output: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let follow_selected = preferred_id.is_none();
+        let default_label = list
+            .iter()
+            .find(|d| d.is_default)
+            .map(|d| format!("跟随系统默认（{}）", d.name))
+            .unwrap_or_else(|| "跟随系统默认".to_string());
+
         div()
             .border_t_1()
             .border_color(rgb(p.grid_line))
@@ -2551,8 +3074,92 @@ impl RecorderView {
                 enter_animation(DURATION_STATE_MS),
                 |el, t| el.opacity(t),
             )
+            // 首位固定提供「跟随系统默认」选项（区分跟随默认与锁定具体设备）
+            .child(
+                div()
+                    .id(SharedString::from(if is_output {
+                        "out-dev-follow-default"
+                    } else {
+                        "in-dev-follow-default"
+                    }))
+                    .role(Role::Button)
+                    .aria_label(default_label.clone())
+                    .tab_index(0)
+                    .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(RADIUS_SM))
+                    .cursor_pointer()
+                    .bg(if follow_selected {
+                        rgb(p.panel_bg)
+                    } else {
+                        rgb(p.chassis_bg)
+                    })
+                    .hover(move |s| s.bg(rgb(p.panel_hover)))
+                    .active(move |s| s.bg(rgb(p.well_bg)))
+                    .tooltip(tooltip_view(
+                        p,
+                        "录音期间自动跟随 Windows 默认设备切换",
+                    ))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.store.update(cx, |s, cx| {
+                            if is_output {
+                                s.select_output(None, cx);
+                            } else {
+                                s.select_input(None, cx);
+                            }
+                        });
+                        if is_output {
+                            this.show_output_picker = false;
+                        } else {
+                            this.show_input_picker = false;
+                        }
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(if follow_selected {
+                                icon(ICON_CHECK, 12.5, p.accent_text).into_any_element()
+                            } else {
+                                div().w(px(12.5)).h(px(12.5)).flex_none().into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .truncate()
+                                    .font(font_ui(if follow_selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    }))
+                                    .text_size(px(TEXT_BODY))
+                                    .text_color(rgb(p.text_primary))
+                                    .child(default_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .font(font_mono(FontWeight::MEDIUM))
+                            .text_size(px(10.0))
+                            .text_color(rgb(p.text_muted))
+                            .child("AUTO"),
+                    ),
+            )
             .children(list.iter().enumerate().map(|(idx, dev)| {
-                let is_selected = selected_id == Some(dev.id.as_str());
+                let is_selected = preferred_id == Some(dev.id.as_str());
                 let dev_id = dev.id.clone();
                 let full_name = dev.name.clone();
                 div()
@@ -2561,6 +3168,10 @@ impl RecorderView {
                         if is_output { "out" } else { "in" },
                         idx
                     )))
+                    .role(Role::Button)
+                    .aria_label(full_name.clone())
+                    .tab_index(0)
+                    .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
                     .px_2p5()
                     .py_1p5()
                     .rounded(px(RADIUS_SM))
@@ -2577,13 +3188,13 @@ impl RecorderView {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         let id_clone = dev_id.clone();
                         this.store.update(cx, |s, cx| {
                             if is_output {
-                                s.select_output(id_clone, cx);
+                                s.select_output(Some(id_clone), cx);
                             } else {
-                                s.select_input(id_clone, cx);
+                                s.select_input(Some(id_clone), cx);
                             }
                         });
                         if is_output {
@@ -2591,6 +3202,7 @@ impl RecorderView {
                         } else {
                             this.show_input_picker = false;
                         }
+                        this.focus_handle.focus(window, cx);
                         cx.notify();
                     }))
                     .child(
@@ -2601,7 +3213,7 @@ impl RecorderView {
                             .items_center()
                             .gap_1p5()
                             .child(if is_selected {
-                                icon(ICON_CHECK, 12.5, p.accent).into_any_element()
+                                icon(ICON_CHECK, 12.5, p.accent_text).into_any_element()
                             } else {
                                 div().w(px(12.5)).h(px(12.5)).flex_none().into_any_element()
                             })
@@ -2633,95 +3245,197 @@ impl RecorderView {
                     })
             }))
     }
-}
 
-fn render_save_dir_row(p: Palette, recordings_dir: &Path) -> impl IntoElement {
-    let dir_to_open = recordings_dir.to_path_buf();
-    let dir_text = recordings_dir.to_string_lossy().into_owned();
-    div()
-        .border_t_1()
-        .border_color(rgb(p.grid_line))
-        .h(px(40.0))
-        .px_3()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_2p5()
-        .child(
-            div()
-                .w(px(80.0))
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .child(icon(ICON_FOLDER, 14.0, p.text_secondary))
-                .child(
-                    div()
-                        .font(font_ui(FontWeight::MEDIUM))
-                        .text_size(px(TEXT_LABEL))
-                        .text_color(rgb(p.text_secondary))
-                        .child("保存目录"),
-                ),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .id("save-dir-path")
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .truncate()
-                        .font(font_mono(FontWeight::NORMAL))
-                        .text_size(px(TEXT_CAPTION))
-                        .text_color(rgb(p.text_muted))
-                        .tooltip(tooltip_view(p, dir_text.clone()))
-                        .child(dir_text),
-                )
-                .child(
-                    div()
-                        .id("btn-open-folder")
-                        .flex_none()
-                        .h(px(28.0))
-                        .px_2p5()
-                        .rounded(px(RADIUS_SM))
-                        .bg(rgb(p.chassis_bg))
-                        .border_1()
-                        .border_color(rgb(p.grid_line))
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(rgb(p.panel_hover)))
-                        .active(move |s| s.bg(rgb(p.well_bg)))
-                        .tooltip(tooltip_view(p, "打开默认录音目录"))
-                        .on_click(move |_, _, _| {
-                            let _ = open_folder(&dir_to_open);
-                        })
-                        .child(icon(ICON_EXTERNAL, 12.5, p.text_primary))
-                        .child(
-                            div()
-                                .font(font_ui(FontWeight::NORMAL))
-                                .text_size(px(TEXT_LABEL))
-                                .text_color(rgb(p.text_primary))
-                                .child("打开"),
-                        ),
-                ),
-        )
+    fn render_save_dir_row(
+        &self,
+        p: Palette,
+        recordings_dir: &Path,
+        has_custom_save_dir: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let dir_to_open = recordings_dir.to_path_buf();
+        let dir_text = recordings_dir.to_string_lossy().into_owned();
+        div()
+            .border_t_1()
+            .border_color(rgb(p.grid_line))
+            .min_h(px(40.0))
+            .px_3()
+            .py_1p5()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(80.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(icon(ICON_FOLDER, 14.0, p.text_secondary))
+                    .child(
+                        div()
+                            .font(font_ui(FontWeight::MEDIUM))
+                            .text_size(px(TEXT_LABEL))
+                            .text_color(rgb(p.text_secondary))
+                            .child("保存目录"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .id("save-dir-path")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .truncate()
+                            .font(font_mono(FontWeight::NORMAL))
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(rgb(p.text_muted))
+                            .tooltip(tooltip_view(p, dir_text.clone()))
+                            .child(dir_text),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("btn-open-folder")
+                                    .role(Role::Button)
+                                    .aria_label("打开录音保存目录")
+                                    .tab_index(0)
+                                    .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
+                                    .h(px(26.0))
+                                    .px_2()
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(rgb(p.chassis_bg))
+                                    .border_1()
+                                    .border_color(rgb(p.grid_line))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(p.panel_hover)))
+                                    .active(move |s| s.bg(rgb(p.well_bg)))
+                                    .tooltip(tooltip_view(p, "打开当前录音保存目录"))
+                                    .on_click(move |_, _, _| {
+                                        let _ = open_folder(&dir_to_open);
+                                    })
+                                    .child(icon(ICON_EXTERNAL, 12.0, p.text_primary))
+                                    .child(
+                                        div()
+                                            .font(font_ui(FontWeight::NORMAL))
+                                            .text_size(px(TEXT_CAPTION))
+                                            .text_color(rgb(p.text_primary))
+                                            .child("打开"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-change-folder")
+                                    .role(Role::Button)
+                                    .aria_label("更改录音保存目录")
+                                    .tab_index(0)
+                                    .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
+                                    .h(px(26.0))
+                                    .px_2()
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(rgb(p.chassis_bg))
+                                    .border_1()
+                                    .border_color(rgb(p.grid_line))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(p.panel_hover)))
+                                    .active(move |s| s.bg(rgb(p.well_bg)))
+                                    .tooltip(tooltip_view(p, "选择自定义录音保存文件夹"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let receiver = cx.prompt_for_paths(PathPromptOptions {
+                                            files: false,
+                                            directories: true,
+                                            multiple: false,
+                                            prompt: Some("选择录音保存目录".into()),
+                                        });
+                                        let store = this.store.clone();
+                                        cx.spawn(async move |_, cx| {
+                                            if let Ok(Ok(Some(paths))) = receiver.await
+                                                && let Some(dir) = paths.into_iter().next()
+                                            {
+                                                let _ = store.update(cx, |s, cx| {
+                                                    s.set_custom_save_dir(dir, cx);
+                                                });
+                                            }
+                                        })
+                                        .detach();
+                                    }))
+                                    .child(
+                                        div()
+                                            .font(font_ui(FontWeight::NORMAL))
+                                            .text_size(px(TEXT_CAPTION))
+                                            .text_color(rgb(p.text_primary))
+                                            .child("更改"),
+                                    ),
+                            )
+                            .when(has_custom_save_dir, |el| {
+                                el.child(
+                                    div()
+                                        .id("btn-reset-folder")
+                                        .role(Role::Button)
+                                        .aria_label("恢复默认保存目录")
+                                        .tab_index(0)
+                                        .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
+                                        .h(px(26.0))
+                                        .px_2()
+                                        .rounded(px(RADIUS_SM))
+                                        .bg(rgb(p.chassis_bg))
+                                        .border_1()
+                                        .border_color(rgb(p.grid_line))
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(rgb(p.panel_hover)))
+                                        .active(move |s| s.bg(rgb(p.well_bg)))
+                                        .tooltip(tooltip_view(
+                                            p,
+                                            "恢复默认保存目录（Documents\\Recordings）",
+                                        ))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.store.update(cx, |s, cx| {
+                                                s.reset_save_dir_to_default(cx);
+                                            });
+                                            this.focus_handle.focus(window, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .font(font_ui(FontWeight::NORMAL))
+                                                .text_size(px(TEXT_CAPTION))
+                                                .text_color(rgb(p.text_secondary))
+                                                .child("默认"),
+                                        ),
+                                )
+                            }),
+                    ),
+            )
+    }
 }
 
 pub(crate) fn new_compact_view(
     store: Entity<RecorderStore>,
     on_expand_main: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    window: &mut Window,
     cx: &mut Context<CompactRecorderView>,
 ) -> CompactRecorderView {
-    CompactRecorderView::new(store, on_expand_main, cx)
+    CompactRecorderView::new(store, on_expand_main, window, cx)
 }
 
 // ============================================================================
@@ -2836,5 +3550,31 @@ mod tests {
         let mid = Palette::lerp(field, dark, 0.5);
         assert_ne!(mid.chassis_bg, field.chassis_bg);
         assert_ne!(mid.chassis_bg, dark.chassis_bg);
+    }
+
+    #[test]
+    fn test_update_banner_hidden_while_recording_or_pending() {
+        let rel = crate::updater::ReleaseInfo::mock_for_test();
+        let avail = UpdateState::Available(rel.clone());
+        assert!(should_show_update_banner(&avail, false, false, false));
+        assert!(!should_show_update_banner(&avail, false, true, false));
+        assert!(!should_show_update_banner(&avail, false, false, true));
+        assert!(!should_show_update_banner(&avail, true, false, false));
+
+        // 已触发下载或错误态仍可见
+        let dl = UpdateState::Downloading {
+            release: rel,
+            downloaded: 100,
+            total: 1000,
+            verifying: false,
+        };
+        assert!(should_show_update_banner(&dl, false, true, false));
+        assert!(!should_show_update_banner(&UpdateState::Idle, false, false, false));
+    }
+
+    #[test]
+    fn test_global_enter_only_when_root_focused() {
+        assert!(should_handle_global_enter(true));
+        assert!(!should_handle_global_enter(false));
     }
 }

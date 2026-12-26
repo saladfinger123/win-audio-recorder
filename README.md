@@ -8,7 +8,7 @@ Windows **x64** 与 **ARM64** 通用会议录音工具（提供 **Rust + GPUI �
 
 > Lightweight Windows x64 & ARM64 WASAPI loopback + microphone meeting audio recorder (native Rust + GPUI desktop app & Python CLI) outputting transcription-ready MP3/WAV files.
 
-### 立即下载（当前版本 `v1.3.0`）
+### 立即下载（当前版本 `v1.4.0`）
 
 [![下载 GUI 版 Windows x64](https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD_GUI_%E7%89%88-Windows_x64_(%E6%8E%A8%E8%8D%90)-FF4D00?style=for-the-badge)](https://github.com/saladfinger123/win-audio-recorder/releases/latest/download/win-audio-recorder-gui-win-x64.exe)
 [![下载 GUI 版 Windows ARM64](https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD_GUI_%E7%89%88-Windows_ARM64-FF4D00?style=for-the-badge)](https://github.com/saladfinger123/win-audio-recorder/releases/latest/download/win-audio-recorder-gui-win-arm64.exe)
@@ -31,7 +31,7 @@ Windows **x64** 与 **ARM64** 通用会议录音工具（提供 **Rust + GPUI �
 
 ### 方式一：直接下载可执行文件（推荐）
 
-最新正式版（`v1.3.0`）提供免安装单文件 `.exe`，按系统架构直接点击下载：
+最新正式版（`v1.4.0`）提供免安装单文件 `.exe`，按系统架构直接点击下载：
 
 | 版本 | 适用平台 | 直接下载 |
 | --- | --- | --- |
@@ -40,7 +40,7 @@ Windows **x64** 与 **ARM64** 通用会议录音工具（提供 **Rust + GPUI �
 | **命令行版（Python CLI）** | Intel / AMD Windows（x64） | [win-audio-recorder-win-x64.exe](https://github.com/saladfinger123/win-audio-recorder/releases/latest/download/win-audio-recorder-win-x64.exe) |
 | **命令行版（Python CLI）** | Snapdragon / Windows on ARM（ARM64） | [win-audio-recorder-win-arm64.exe](https://github.com/saladfinger123/win-audio-recorder/releases/latest/download/win-audio-recorder-win-arm64.exe) |
 
-- 图形界面版详情见 [`gui/README.md`](gui/README.md)（支持 Field 亮色 / Obsidian 暗色双主题、OLED 声波与 24 段峰值保持 LED 电平表、后台托盘常驻、会议开始自动弹出提醒卡片一键录制、窗口自适应高度以及停录后选择是否保存）。
+- 图形界面版详情见 [`gui/README.md`](gui/README.md)（支持 Field 亮色 / Obsidian 暗色双主题、OLED 声波与 24 段峰值保持 LED 电平表、后台托盘常驻、崩溃/退出未保存录音恢复、设备断线重连与默认设备跟随、可配置保存目录、会议开始自动提醒一键录制、键盘 Tab 导航与停录保存确认）。
 - 双击运行即可开始使用；如需命令行版桌面快捷方式，可将 `.exe` 与 [`install.ps1`](install.ps1) 放在同一目录后右键「使用 PowerShell 运行」。
 
 ### 方式二：通过 `uv` 从源码运行

@@ -21,6 +21,101 @@ const JITTER_BUFFER_SECS: f64 = 0.04; // 40 ms 抖动缓冲，避免 Windows 15.
 const MAX_CATCHUP_FRAMES: u64 = CAPTURE_RATE as u64 * 2; // 超过 2 秒视为休眠/时钟跳变，跳过挂起空白段
 pub const WAVEFORM_BARS: usize = 48;
 
+pub const OUTPUT_RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const MIC_FAST_RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const MIC_LOW_RATE_RETRY_INTERVAL: Duration = Duration::from_secs(3);
+pub const DEFAULT_DEVICE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// 录音设备选择策略：明确区分「跟随系统默认」与「锁定指定设备」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceSelection {
+    FollowDefault,
+    Explicit(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconnectCandidate {
+    SameDevice(String),
+    SystemDefault,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconnectAction {
+    RetryAfter(Duration),
+    ContinueDegradedLowRate(Duration),
+    StopRecording,
+}
+
+/// 计算流中断后的重连尝试顺序：优先尝试原设备，失败后回落至系统默认设备。
+pub fn reconnect_attempt_order(
+    selection: &DeviceSelection,
+    active_device_id: Option<&str>,
+) -> Vec<ReconnectCandidate> {
+    let mut order = Vec::with_capacity(2);
+    let preferred_same = match selection {
+        DeviceSelection::Explicit(id) if !id.is_empty() => Some(id.as_str()),
+        _ => active_device_id.filter(|s| !s.is_empty()),
+    };
+    if let Some(id) = preferred_same {
+        order.push(ReconnectCandidate::SameDevice(id.to_string()));
+    }
+    order.push(ReconnectCandidate::SystemDefault);
+    order
+}
+
+/// 根据设备类型、已重试时长与尝试次数决策下一步重连动作。
+pub fn decide_reconnect_action(
+    is_system: bool,
+    elapsed: Duration,
+    attempt: u32,
+) -> ReconnectAction {
+    let budget = if is_system {
+        OUTPUT_RECONNECT_TIMEOUT
+    } else {
+        MIC_FAST_RECONNECT_TIMEOUT
+    };
+    if elapsed < budget {
+        let delay = if attempt < 2 {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(500)
+        };
+        ReconnectAction::RetryAfter(delay)
+    } else if is_system {
+        ReconnectAction::StopRecording
+    } else {
+        ReconnectAction::ContinueDegradedLowRate(MIC_LOW_RATE_RETRY_INTERVAL)
+    }
+}
+
+/// 仅当选择策略为「跟随系统默认」且默认设备 ID 发生变更时，返回应切换的新设备 ID。
+pub fn should_switch_for_default_change(
+    selection: &DeviceSelection,
+    active_device_id: Option<&str>,
+    current_default_id: Option<&str>,
+) -> Option<String> {
+    if !matches!(selection, DeviceSelection::FollowDefault) {
+        return None;
+    }
+    let def = current_default_id.filter(|s| !s.is_empty())?;
+    if active_device_id == Some(def) {
+        None
+    } else {
+        Some(def.to_string())
+    }
+}
+
+/// 判断写入中断后落盘文件是否已包含有效音频内容。
+pub fn has_recorded_audio(format: OutputFormat, frames_written_48k: u64, file_size_bytes: u64) -> bool {
+    if frames_written_48k == 0 {
+        return false;
+    }
+    match format {
+        OutputFormat::Mp3 => file_size_bytes > 0,
+        OutputFormat::Wav => file_size_bytes > 44,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
     Mp3,
@@ -82,6 +177,8 @@ pub struct RecorderMetrics {
     pub bytes_written: AtomicU64,
     waveform: Mutex<VecDeque<f32>>,
     warnings: Mutex<Vec<String>>,
+    live_sys_warning: Mutex<Option<String>>,
+    live_mic_warning: Mutex<Option<String>>,
     pub stopped_unexpectedly: AtomicBool,
 }
 
@@ -96,6 +193,8 @@ impl RecorderMetrics {
             bytes_written: AtomicU64::new(0),
             waveform: Mutex::new(wf),
             warnings: Mutex::new(Vec::new()),
+            live_sys_warning: Mutex::new(None),
+            live_mic_warning: Mutex::new(None),
             stopped_unexpectedly: AtomicBool::new(false),
         }
     }
@@ -140,18 +239,45 @@ impl RecorderMetrics {
         }
     }
 
+    pub fn set_live_warning(&self, is_system: bool, msg: Option<String>) {
+        let slot = if is_system {
+            &self.live_sys_warning
+        } else {
+            &self.live_mic_warning
+        };
+        if let Ok(mut guard) = slot.lock() {
+            *guard = msg;
+        }
+    }
+
     pub fn warnings_snapshot(&self) -> Vec<String> {
-        self.warnings
-            .lock()
-            .map(|w| w.clone())
-            .unwrap_or_default()
+        let mut out = Vec::new();
+        if let Ok(g) = self.live_sys_warning.lock()
+            && let Some(msg) = g.as_ref()
+        {
+            out.push(msg.clone());
+        }
+        if let Ok(g) = self.live_mic_warning.lock()
+            && let Some(msg) = g.as_ref()
+            && !out.contains(msg)
+        {
+            out.push(msg.clone());
+        }
+        if let Ok(w) = self.warnings.lock() {
+            for msg in w.iter() {
+                if !out.contains(msg) {
+                    out.push(msg.clone());
+                }
+            }
+        }
+        out
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct RecordingConfig {
-    pub output_device_id: Option<String>,
-    pub input_device_id: Option<String>,
+    pub output_selection: DeviceSelection,
+    pub input_selection: DeviceSelection,
     pub include_mic: bool,
     pub format: OutputFormat,
     pub output_override: Option<PathBuf>,
@@ -164,6 +290,7 @@ pub struct RecordingResult {
     pub file_size_bytes: u64,
     pub format: OutputFormat,
     pub warnings: Vec<String>,
+    pub write_error: Option<String>,
 }
 
 pub struct ActiveRecording {
@@ -475,7 +602,7 @@ fn mixer_loop(
 
     let (sys_ready_tx, sys_ready_rx) = std::sync::mpsc::channel::<Result<()>>();
     let sys_handle = {
-        let dev_id = config.output_device_id.clone();
+        let selection = config.output_selection.clone();
         let buf = Arc::clone(&sys_buf);
         let stop = Arc::clone(&stop_flag);
         let alive = Arc::clone(&sys_alive);
@@ -486,7 +613,7 @@ fn mixer_loop(
                 capture_loop(
                     Direction::Render,
                     Direction::Capture,
-                    dev_id,
+                    selection,
                     buf,
                     stop,
                     alive,
@@ -510,7 +637,7 @@ fn mixer_loop(
 
     let mic_handle = if config.include_mic {
         let (mic_ready_tx, mic_ready_rx) = std::sync::mpsc::channel::<Result<()>>();
-        let dev_id = config.input_device_id.clone();
+        let selection = config.input_selection.clone();
         let buf = Arc::clone(&mic_buf);
         let stop = Arc::clone(&stop_flag);
         let alive = Arc::clone(&mic_alive);
@@ -521,7 +648,7 @@ fn mixer_loop(
                 capture_loop(
                     Direction::Capture,
                     Direction::Capture,
-                    dev_id,
+                    selection,
                     buf,
                     stop,
                     alive,
@@ -581,7 +708,7 @@ fn mixer_loop(
     while !stop_flag.load(Ordering::Relaxed) {
         if !sys_alive.load(Ordering::Relaxed) {
             metrics.stopped_unexpectedly.store(true, Ordering::Relaxed);
-            metrics.push_warning("系统声音采集流已中断（输出设备可能已切换或拔出）。".to_string());
+            metrics.push_warning("系统声音采集流已中断且未能重连，已自动停止录音。".to_string());
             stop_flag.store(true, Ordering::Relaxed);
             break;
         }
@@ -620,7 +747,6 @@ fn mixer_loop(
                 }
                 Err(err) => {
                     metrics.stopped_unexpectedly.store(true, Ordering::Relaxed);
-                    metrics.push_warning(format!("写入录音文件失败：{err}"));
                     stop_flag.store(true, Ordering::Relaxed);
                     io_err = Some(err);
                     break;
@@ -638,57 +764,109 @@ fn mixer_loop(
         let _ = mh.join();
     }
 
-    if let Some(err) = io_err {
-        return Err(err);
-    }
-
-    // 采集线程全部退出后，排空系统声与麦克风残留尾音（含系统静音但人声说话的最后残片）
-    for _ in 0..20 {
-        let sys_avail = sys_buf.lock().map(|b| b.len()).unwrap_or(0);
-        let mic_avail = if had_mic {
-            mic_buf.lock().map(|b| b.len()).unwrap_or(0)
-        } else {
-            0
-        };
-        let avail = sys_avail.max(mic_avail);
-        if avail == 0 {
-            break;
-        }
-        let chunk_len = if avail >= MIX_CHUNK_FRAMES {
-            MIX_CHUNK_FRAMES
-        } else {
-            // 向上对齐 3 的倍数，保证 WAV 48k->16k 降采样不丢尾帧
-            avail.div_ceil(3) * 3
-        };
-        drain_chunk(&sys_buf, &mut sys_chunk[..chunk_len]);
-        if had_mic {
-            drain_chunk(&mic_buf, &mut mic_chunk[..chunk_len]);
-            for i in 0..chunk_len {
-                mixed_chunk[i] = mix_frame(sys_chunk[i], mic_chunk[i]);
+    // 未发生写入错误时排空系统声与麦克风残留尾音（含系统静音但人声说话的最后残片）
+    if io_err.is_none() {
+        for _ in 0..20 {
+            let sys_avail = sys_buf.lock().map(|b| b.len()).unwrap_or(0);
+            let mic_avail = if had_mic {
+                mic_buf.lock().map(|b| b.len()).unwrap_or(0)
+            } else {
+                0
+            };
+            let avail = sys_avail.max(mic_avail);
+            if avail == 0 {
+                break;
             }
-        } else {
-            mixed_chunk[..chunk_len].copy_from_slice(&sys_chunk[..chunk_len]);
+            let chunk_len = if avail >= MIX_CHUNK_FRAMES {
+                MIX_CHUNK_FRAMES
+            } else {
+                // 向上对齐 3 的倍数，保证 WAV 48k->16k 降采样不丢尾帧
+                avail.div_ceil(3) * 3
+            };
+            drain_chunk(&sys_buf, &mut sys_chunk[..chunk_len]);
+            if had_mic {
+                drain_chunk(&mic_buf, &mut mic_chunk[..chunk_len]);
+                for i in 0..chunk_len {
+                    mixed_chunk[i] = mix_frame(sys_chunk[i], mic_chunk[i]);
+                }
+            } else {
+                mixed_chunk[..chunk_len].copy_from_slice(&sys_chunk[..chunk_len]);
+            }
+            match writer.write_mono_48k(&mixed_chunk[..chunk_len]) {
+                Ok(bytes) => {
+                    frames_written_48k += chunk_len as u64;
+                    metrics
+                        .frames_written
+                        .store(frames_written_48k, Ordering::Relaxed);
+                    metrics.bytes_written.store(bytes, Ordering::Relaxed);
+                }
+                Err(err) => {
+                    metrics.stopped_unexpectedly.store(true, Ordering::Relaxed);
+                    io_err = Some(err);
+                    break;
+                }
+            }
         }
-        let bytes = writer.write_mono_48k(&mixed_chunk[..chunk_len])?;
-        frames_written_48k += chunk_len as u64;
-        metrics
-            .frames_written
-            .store(frames_written_48k, Ordering::Relaxed);
-        metrics.bytes_written.store(bytes, Ordering::Relaxed);
     }
 
-    writer.finish()?;
+    finalize_recording_writer(
+        writer,
+        out_path,
+        config.format,
+        frames_written_48k,
+        io_err,
+        &metrics,
+    )
+}
+
+/// 统一封包写入器：即使中途发生磁盘写入错误也尽量刷盘/修复 WAV 头，若已录有有效音频则保留为可保存片段。
+fn finalize_recording_writer(
+    writer: AudioWriter,
+    out_path: PathBuf,
+    format: OutputFormat,
+    frames_written_48k: u64,
+    mut io_err: Option<anyhow::Error>,
+    metrics: &RecorderMetrics,
+) -> Result<RecordingResult> {
+    if let Err(finish_err) = writer.finish() {
+        if io_err.is_none() {
+            io_err = Some(finish_err);
+        }
+    }
+    if io_err.is_some() && format == OutputFormat::Wav {
+        let _ = platform::repair_wav_header_if_needed(&out_path);
+    }
 
     let file_size_bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
     metrics.bytes_written.store(file_size_bytes, Ordering::Relaxed);
+
+    if let Some(err) = io_err {
+        if has_recorded_audio(format, frames_written_48k, file_size_bytes) {
+            let err_text = err.to_string();
+            metrics.push_warning(format!(
+                "写入录音文件失败（{err_text}），已封包保留已录制的片段，请确认保存。"
+            ));
+            let duration_secs = frames_written_48k as f64 / CAPTURE_RATE as f64;
+            return Ok(RecordingResult {
+                path: out_path,
+                duration_secs,
+                file_size_bytes,
+                format,
+                warnings: metrics.warnings_snapshot(),
+                write_error: Some(err_text),
+            });
+        }
+        return Err(err);
+    }
 
     let duration_secs = frames_written_48k as f64 / CAPTURE_RATE as f64;
     Ok(RecordingResult {
         path: out_path,
         duration_secs,
         file_size_bytes,
-        format: config.format,
+        format,
         warnings: metrics.warnings_snapshot(),
+        write_error: None,
     })
 }
 
@@ -704,11 +882,119 @@ fn drain_chunk(buf: &Mutex<VecDeque<f32>>, out: &mut [f32]) {
     }
 }
 
+/// 可被停录信号在 50ms 内中断的休眠，避免重连退避期间停止录音发生阻塞/死锁。
+fn sleep_interruptible(duration: Duration, stop_flag: &AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
+    while !stop_flag.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let step = (deadline - now).min(Duration::from_millis(50));
+        thread::sleep(step);
+    }
+    true
+}
+
+struct ActiveCaptureStream {
+    audio_client: AudioClient,
+    capture_client: wasapi::AudioCaptureClient,
+    h_event: wasapi::Handle,
+    active_device_id: Option<String>,
+    channels: usize,
+    sample_type: SampleType,
+    bits_per_sample: u16,
+    valid_bits: u16,
+    resampler: LinearResampler,
+}
+
+impl ActiveCaptureStream {
+    fn from_opened(
+        audio_client: AudioClient,
+        capture_client: wasapi::AudioCaptureClient,
+        h_event: wasapi::Handle,
+        active_fmt: WaveFormat,
+        active_device_id: Option<String>,
+    ) -> Result<Self> {
+        audio_client
+            .start_stream()
+            .map_err(|err| anyhow!("启动音频流失败：{err}"))?;
+        let channels = active_fmt.get_nchannels() as usize;
+        let src_rate = active_fmt.get_samplespersec();
+        let sample_type = active_fmt.get_subformat().unwrap_or(SampleType::Float);
+        let bits_per_sample = active_fmt.get_bitspersample();
+        let valid_bits = active_fmt.get_validbitspersample();
+        Ok(Self {
+            audio_client,
+            capture_client,
+            h_event,
+            active_device_id,
+            channels,
+            sample_type,
+            bits_per_sample,
+            valid_bits,
+            resampler: LinearResampler::new(src_rate, CAPTURE_RATE),
+        })
+    }
+
+    fn stop_and_drop(self) {
+        let _ = self.audio_client.stop_stream();
+    }
+}
+
+fn query_default_device_id(enumerator: &DeviceEnumerator, device_dir: Direction) -> Option<String> {
+    enumerator
+        .get_default_device(device_dir)
+        .ok()
+        .and_then(|d| d.get_id().ok())
+}
+
+fn open_capture_from_candidates(
+    device_dir: Direction,
+    stream_dir: Direction,
+    candidates: &[ReconnectCandidate],
+) -> Result<(ActiveCaptureStream, bool)> {
+    let enumerator = DeviceEnumerator::new().context("创建 WASAPI 枚举器失败")?;
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for (idx, cand) in candidates.iter().enumerate() {
+        let device_res = match cand {
+            ReconnectCandidate::SameDevice(id) => enumerator
+                .get_device(id)
+                .map_err(|e| anyhow!("获取设备失败：{e}")),
+            ReconnectCandidate::SystemDefault => enumerator
+                .get_default_device(device_dir)
+                .map_err(|e| anyhow!("无法获取系统默认音频设备：{e}")),
+        };
+        let device = match device_res {
+            Ok(d) => d,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        let opened_id = device.get_id().ok();
+        match open_capture_on_device(&device, stream_dir).and_then(|(c, cap, ev, fmt)| {
+            ActiveCaptureStream::from_opened(c, cap, ev, fmt, opened_id)
+        }) {
+            Ok(stream) => {
+                let fell_back = idx > 0 && matches!(cand, ReconnectCandidate::SystemDefault);
+                return Ok((stream, fell_back));
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow!("无法打开任何可用音频设备")))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture_loop(
     device_dir: Direction,
     stream_dir: Direction,
-    device_id: Option<String>,
+    selection: DeviceSelection,
     out_buf: Arc<Mutex<VecDeque<f32>>>,
     stop_flag: Arc<AtomicBool>,
     alive_flag: Arc<AtomicBool>,
@@ -718,60 +1004,62 @@ fn capture_loop(
 ) {
     let _ = wasapi::initialize_mta();
 
-    let setup = open_capture_client(device_dir, stream_dir, device_id.as_deref());
-    let (audio_client, capture_client, h_event, active_fmt, fell_back_to_default) = match setup {
-        Ok(v) => v,
-        Err(err) => {
-            alive_flag.store(false, Ordering::Relaxed);
-            let _ = ready_tx.send(Err(err));
-            return;
-        }
+    let initial_candidates = match &selection {
+        DeviceSelection::Explicit(id) if !id.is_empty() => vec![
+            ReconnectCandidate::SameDevice(id.clone()),
+            ReconnectCandidate::SystemDefault,
+        ],
+        _ => vec![ReconnectCandidate::SystemDefault],
     };
+
+    let (mut stream, fell_back_to_default) =
+        match open_capture_from_candidates(device_dir, stream_dir, &initial_candidates) {
+            Ok(v) => v,
+            Err(err) => {
+                alive_flag.store(false, Ordering::Relaxed);
+                let _ = ready_tx.send(Err(err));
+                return;
+            }
+        };
 
     if fell_back_to_default {
         let tag = if is_system { "输出" } else { "麦克风" };
         metrics.push_warning(format!("所选{tag}设备不可用，已自动切换为系统默认设备。"));
     }
 
-    if let Err(err) = audio_client.start_stream() {
-        alive_flag.store(false, Ordering::Relaxed);
-        let _ = ready_tx.send(Err(anyhow!("启动音频流失败：{err}")));
-        return;
-    }
-
     let _ = ready_tx.send(Ok(()));
 
-    let channels = active_fmt.get_nchannels() as usize;
-    let src_rate = active_fmt.get_samplespersec();
-    let sample_type = active_fmt.get_subformat().unwrap_or(SampleType::Float);
-    let bits_per_sample = active_fmt.get_bitspersample();
-    let valid_bits = active_fmt.get_validbitspersample();
-
     let mut raw_bytes: VecDeque<u8> = VecDeque::with_capacity(65_536);
-    let mut resampler = LinearResampler::new(src_rate, CAPTURE_RATE);
     let mut smoothed_level = 0.0f32;
+    let mut last_default_check = Instant::now();
+    let mut enumerator = DeviceEnumerator::new().ok();
 
     while !stop_flag.load(Ordering::Relaxed) {
-        let _ = h_event.wait_for_event(50);
+        let _ = stream.h_event.wait_for_event(50);
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+
         let mut received_any = false;
+        let mut stream_err: Option<String> = None;
 
         loop {
-            match capture_client.get_next_packet_size() {
+            match stream.capture_client.get_next_packet_size() {
                 Ok(Some(0)) | Ok(None) => break,
                 Ok(Some(_)) => {
                     raw_bytes.clear();
-                    match capture_client.read_from_device_to_deque(&mut raw_bytes) {
+                    match stream.capture_client.read_from_device_to_deque(&mut raw_bytes) {
                         Ok(_) if !raw_bytes.is_empty() => {
                             received_any = true;
                             let bytes_slice = raw_bytes.make_contiguous();
                             let interleaved = decode_pcm_to_f32(
                                 bytes_slice,
-                                sample_type,
-                                bits_per_sample,
-                                valid_bits,
+                                stream.sample_type,
+                                stream.bits_per_sample,
+                                stream.valid_bits,
                             );
-                            let mono = to_mono_f32(&interleaved, channels);
-                            let mono_48k = resampler.process(&mono);
+                            let mono = to_mono_f32(&interleaved, stream.channels);
+                            let mono_48k = stream.resampler.process(&mono);
 
                             let lvl = compute_level(&mono_48k);
                             smoothed_level = smoothed_level * 0.45 + lvl * 0.55;
@@ -793,24 +1081,149 @@ fn capture_loop(
                         }
                         Ok(_) => break,
                         Err(err) => {
-                            if !stop_flag.load(Ordering::Relaxed) {
-                                let tag = if is_system { "系统声音" } else { "麦克风" };
-                                metrics.push_warning(format!("{tag}采集异常：{err}"));
-                            }
-                            alive_flag.store(false, Ordering::Relaxed);
-                            let _ = audio_client.stop_stream();
-                            return;
+                            stream_err = Some(err.to_string());
+                            break;
                         }
                     }
                 }
                 Err(err) => {
-                    if !stop_flag.load(Ordering::Relaxed) {
-                        let tag = if is_system { "系统声音" } else { "麦克风" };
-                        metrics.push_warning(format!("{tag}采集流中断：{err}"));
+                    stream_err = Some(err.to_string());
+                    break;
+                }
+            }
+        }
+
+        // 流出错时：立即停止并释放旧流，按重连策略原地重试（不派生新线程、无句柄泄漏）
+        if let Some(err_msg) = stream_err {
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let prev_id = stream.active_device_id.clone();
+            stream.stop_and_drop();
+            raw_bytes.clear();
+            smoothed_level = 0.0;
+            if is_system {
+                metrics.set_sys_level(0.0);
+                metrics.set_live_warning(
+                    true,
+                    Some("系统输出设备已中断，正在尝试重连（最多 10 秒）…".to_string()),
+                );
+            } else {
+                alive_flag.store(false, Ordering::Relaxed);
+                metrics.set_mic_level(0.0);
+                metrics.set_live_warning(
+                    false,
+                    Some("麦克风已断开，正在尝试重连…".to_string()),
+                );
+            }
+
+            let reconnect_started = Instant::now();
+            let mut attempt: u32 = 0;
+            let mut degraded_logged = false;
+
+            let reconnected = loop {
+                if stop_flag.load(Ordering::Relaxed) {
+                    break None;
+                }
+                let cands = reconnect_attempt_order(&selection, prev_id.as_deref());
+                match open_capture_from_candidates(device_dir, stream_dir, &cands) {
+                    Ok((new_stream, fell_back)) => {
+                        metrics.set_live_warning(is_system, None);
+                        if !is_system {
+                            // 清除断开前的旧缓冲并恢复混音
+                            if let Ok(mut q) = out_buf.lock() {
+                                q.clear();
+                            }
+                            alive_flag.store(true, Ordering::Relaxed);
+                        }
+                        if fell_back {
+                            let tag = if is_system { "输出" } else { "麦克风" };
+                            metrics.push_warning(format!(
+                                "原{tag}设备已断开，已自动切换至系统默认设备继续录制。"
+                            ));
+                        }
+                        break Some(new_stream);
                     }
+                    Err(_) => match decide_reconnect_action(
+                        is_system,
+                        reconnect_started.elapsed(),
+                        attempt,
+                    ) {
+                        ReconnectAction::RetryAfter(delay) => {
+                            attempt = attempt.saturating_add(1);
+                            if sleep_interruptible(delay, &stop_flag) {
+                                break None;
+                            }
+                        }
+                        ReconnectAction::ContinueDegradedLowRate(delay) => {
+                            metrics.set_live_warning(
+                                false,
+                                Some("麦克风已断开，当前仅录系统声音（正在后台重试）".to_string()),
+                            );
+                            if !degraded_logged {
+                                degraded_logged = true;
+                                metrics.push_warning(format!(
+                                    "麦克风采集流中断（{err_msg}），已降级为仅录系统声音并持续后台重试。"
+                                ));
+                            }
+                            attempt = attempt.saturating_add(1);
+                            if sleep_interruptible(delay, &stop_flag) {
+                                break None;
+                            }
+                        }
+                        ReconnectAction::StopRecording => {
+                            metrics.set_live_warning(true, None);
+                            metrics.push_warning(format!(
+                                "系统声音采集流中断（{err_msg}），10 秒内未能恢复，已停止录音。"
+                            ));
+                            alive_flag.store(false, Ordering::Relaxed);
+                            return;
+                        }
+                    },
+                }
+            };
+
+            match reconnected {
+                Some(new_stream) => {
+                    stream = new_stream;
+                    last_default_check = Instant::now();
+                    continue;
+                }
+                None => {
                     alive_flag.store(false, Ordering::Relaxed);
-                    let _ = audio_client.stop_stream();
                     return;
+                }
+            }
+        }
+
+        // 「跟随系统默认」模式下约每秒检测一次默认设备是否切换，变化时无缝重开流并重置重采样器
+        if matches!(selection, DeviceSelection::FollowDefault)
+            && last_default_check.elapsed() >= DEFAULT_DEVICE_POLL_INTERVAL
+        {
+            last_default_check = Instant::now();
+            if enumerator.is_none() {
+                enumerator = DeviceEnumerator::new().ok();
+            }
+            let current_default = enumerator
+                .as_ref()
+                .and_then(|e| query_default_device_id(e, device_dir));
+            if let Some(new_default_id) = should_switch_for_default_change(
+                &selection,
+                stream.active_device_id.as_deref(),
+                current_default.as_deref(),
+            ) {
+                let switch_cands = [
+                    ReconnectCandidate::SameDevice(new_default_id),
+                    ReconnectCandidate::SystemDefault,
+                ];
+                // 先打开新流，仅在打开成功时再停掉旧流，避免切换瞬间失败白丢现有采集流
+                if let Ok((new_stream, _)) =
+                    open_capture_from_candidates(device_dir, stream_dir, &switch_cands)
+                {
+                    stream.stop_and_drop();
+                    raw_bytes.clear();
+                    stream = new_stream;
+                    continue;
                 }
             }
         }
@@ -828,43 +1241,8 @@ fn capture_loop(
         }
     }
 
-    let _ = audio_client.stop_stream();
+    stream.stop_and_drop();
     alive_flag.store(false, Ordering::Relaxed);
-}
-
-fn open_capture_client(
-    device_dir: Direction,
-    stream_dir: Direction,
-    device_id: Option<&str>,
-) -> Result<(
-    AudioClient,
-    wasapi::AudioCaptureClient,
-    wasapi::Handle,
-    WaveFormat,
-    bool,
-)> {
-    let enumerator = DeviceEnumerator::new().context("创建 WASAPI 枚举器失败")?;
-    if let Some(id) = device_id
-        && !id.is_empty()
-    {
-        if let Ok(device) = enumerator.get_device(id)
-            && let Ok((c, cap, ev, fmt)) = open_capture_on_device(&device, stream_dir)
-        {
-            return Ok((c, cap, ev, fmt, false));
-        }
-        // 已拔出或失效的设备 ID，回落到系统当前默认活跃设备
-        let fallback = enumerator
-            .get_default_device(device_dir)
-            .context("无法获取系统默认音频设备")?;
-        let (c, cap, ev, fmt) = open_capture_on_device(&fallback, stream_dir)?;
-        return Ok((c, cap, ev, fmt, true));
-    }
-
-    let device = enumerator
-        .get_default_device(device_dir)
-        .context("无法获取系统默认音频设备")?;
-    let (c, cap, ev, fmt) = open_capture_on_device(&device, stream_dir)?;
-    Ok((c, cap, ev, fmt, false))
 }
 
 fn open_capture_on_device(
@@ -1159,6 +1537,131 @@ mod tests {
         wav_writer.finish().unwrap();
         let wav_bytes = std::fs::metadata(&wav_path).unwrap().len();
         assert!(wav_bytes > 44);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_reconnect_and_default_follow_decisions() {
+        // 显式设备重连顺序：先原设备，再系统默认
+        let order_exp =
+            reconnect_attempt_order(&DeviceSelection::Explicit("dev-a".into()), Some("dev-a"));
+        assert_eq!(
+            order_exp,
+            vec![
+                ReconnectCandidate::SameDevice("dev-a".into()),
+                ReconnectCandidate::SystemDefault,
+            ]
+        );
+        // 跟随默认模式但已知先前活跃设备：同样先原设备再默认
+        let order_follow = reconnect_attempt_order(&DeviceSelection::FollowDefault, Some("dev-b"));
+        assert_eq!(
+            order_follow,
+            vec![
+                ReconnectCandidate::SameDevice("dev-b".into()),
+                ReconnectCandidate::SystemDefault,
+            ]
+        );
+        // 无历史活跃设备 ID：直接尝试系统默认
+        assert_eq!(
+            reconnect_attempt_order(&DeviceSelection::FollowDefault, None),
+            vec![ReconnectCandidate::SystemDefault]
+        );
+
+        // 输出设备：10s 内短退避重试，10s 后停止录音
+        assert_eq!(
+            decide_reconnect_action(true, Duration::from_secs(0), 0),
+            ReconnectAction::RetryAfter(Duration::from_millis(250))
+        );
+        assert_eq!(
+            decide_reconnect_action(true, Duration::from_secs(5), 4),
+            ReconnectAction::RetryAfter(Duration::from_millis(500))
+        );
+        assert_eq!(
+            decide_reconnect_action(true, Duration::from_secs(10), 20),
+            ReconnectAction::StopRecording
+        );
+
+        // 麦克风：10s 内快速重试，10s 后继续降级低频重试，绝不中断录音
+        assert_eq!(
+            decide_reconnect_action(false, Duration::from_secs(3), 5),
+            ReconnectAction::RetryAfter(Duration::from_millis(500))
+        );
+        assert_eq!(
+            decide_reconnect_action(false, Duration::from_secs(10), 20),
+            ReconnectAction::ContinueDegradedLowRate(MIC_LOW_RATE_RETRY_INTERVAL)
+        );
+
+        // 默认切换策略：仅 FollowDefault 且默认 ID 变动时切换；Explicit 始终不切换
+        assert_eq!(
+            should_switch_for_default_change(
+                &DeviceSelection::FollowDefault,
+                Some("dev-a"),
+                Some("dev-b")
+            ),
+            Some("dev-b".to_string())
+        );
+        assert_eq!(
+            should_switch_for_default_change(
+                &DeviceSelection::FollowDefault,
+                Some("dev-a"),
+                Some("dev-a")
+            ),
+            None
+        );
+        assert_eq!(
+            should_switch_for_default_change(
+                &DeviceSelection::Explicit("dev-a".into()),
+                Some("dev-a"),
+                Some("dev-b")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_write_error_salvages_partial_audio_and_flags_write_error() {
+        let tmp = std::env::temp_dir().join(format!("war_salvage_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let samples = vec![0.15f32; CAPTURE_RATE as usize / 4]; // 0.25s
+
+        // WAV 写入中途出错：应封包/修复头部、保留可播放片段、并标记 write_error
+        let wav_path = tmp.join("partial.wav");
+        let mut wav_writer = AudioWriter::open(&wav_path, OutputFormat::Wav).unwrap();
+        wav_writer.write_mono_48k(&samples).unwrap();
+        let metrics = RecorderMetrics::new();
+        let res = finalize_recording_writer(
+            wav_writer,
+            wav_path.clone(),
+            OutputFormat::Wav,
+            samples.len() as u64,
+            Some(anyhow!("模拟磁盘已满")),
+            &metrics,
+        )
+        .expect("partial WAV should be salvaged");
+        assert!(res.write_error.as_deref().is_some_and(|e| e.contains("磁盘已满")));
+        assert!(res.file_size_bytes > 44);
+        assert!(!res.warnings.is_empty());
+        let reader = hound::WavReader::open(&wav_path).expect("salvaged WAV must be readable");
+        assert!(reader.duration() > 0);
+
+        // 0 帧写入错误：无可保留音频，直接返回 Err
+        let empty_path = tmp.join("empty.mp3");
+        let mp3_writer = AudioWriter::open(&empty_path, OutputFormat::Mp3).unwrap();
+        let metrics_empty = RecorderMetrics::new();
+        assert!(
+            finalize_recording_writer(
+                mp3_writer,
+                empty_path,
+                OutputFormat::Mp3,
+                0,
+                Some(anyhow!("disk full")),
+                &metrics_empty,
+            )
+            .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

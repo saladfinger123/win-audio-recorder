@@ -10,7 +10,7 @@ mod ui;
 mod updater;
 
 use anyhow::{Context as _, Result, anyhow};
-use audio::{ActiveRecording, OutputFormat, RecordingConfig};
+use audio::{ActiveRecording, DeviceSelection, OutputFormat, RecordingConfig};
 use gpui::{
     App, AppContext as _, Bounds, Entity, QuitMode, TitlebarOptions, WindowBackgroundAppearance,
     WindowBounds, WindowHandle, WindowKind, WindowOptions, WindowVisibility, point, px, size,
@@ -18,13 +18,13 @@ use gpui::{
 use gpui_platform::application;
 use meeting::{MeetingEvent, MeetingWatcherHandle};
 use platform::{
-    SingleInstanceGuard, acquire_single_instance_with_retry, attach_parent_console_if_needed,
-    format_hms, format_size, is_system_reduce_motion_enabled,
+    RectF, SingleInstanceGuard, acquire_single_instance_with_retry, attach_parent_console_if_needed,
+    format_hms, format_size, is_system_reduce_motion_enabled, resolve_compact_origin,
 };
 use reminder::{
     REMINDER_HEIGHT, REMINDER_SCREEN_MARGIN, REMINDER_WIDTH, ReminderCardView, UpdateCardView,
 };
-use state::RecorderStore;
+use state::{RecorderStore, WindowCloseDecision, decide_main_window_close};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -147,8 +147,8 @@ fn parse_cli_args() -> Result<CliArgs> {
 fn run_headless_duration(cli: CliArgs) -> Result<()> {
     let secs = cli.duration.expect("duration checked");
     let config = RecordingConfig {
-        output_device_id: None,
-        input_device_id: None,
+        output_selection: DeviceSelection::FollowDefault,
+        input_selection: DeviceSelection::FollowDefault,
         include_mic: !cli.no_mic,
         format: cli.format,
         output_override: cli.output,
@@ -166,6 +166,9 @@ fn run_headless_duration(cli: CliArgs) -> Result<()> {
         res.duration_secs,
         format_size(res.file_size_bytes)
     );
+    if let Some(write_err) = res.write_error {
+        return Err(anyhow!("录音写入发生错误：{write_err}"));
+    }
     Ok(())
 }
 
@@ -193,7 +196,11 @@ fn open_or_focus_main_window(
         (c.compact_window.take(), c.update_card_window.take())
     };
     if let Some(old_compact) = old_compact {
-        let _ = old_compact.update(cx, |_, window, _| {
+        let store_for_save = store.clone();
+        let _ = old_compact.update(cx, |_, window, cx| {
+            let origin = window.window_bounds().get_bounds().origin;
+            let pos = (f32::from(origin.x).round() as i32, f32::from(origin.y).round() as i32);
+            store_for_save.update(cx, |s, _| s.set_compact_pos(pos, true));
             window.remove_window();
         });
     }
@@ -277,23 +284,32 @@ fn open_or_focus_main_window(
             })
             .detach();
 
-        // 关闭按钮（X）：托盘可用且开启 close_to_tray（或录音中）时收起到托盘，否则正常退出
+        // 关闭按钮（X）：按 A6 决策（待保存态有托盘收起、无托盘保持打开，不因点击 X 误删待保存录音）
         let coord_for_close = Rc::clone(&coord_for_build);
         let store_for_close = store_clone.clone();
         window.on_window_should_close(cx, move |_, cx| {
-            let has_tray = {
-                let mut c = coord_for_close.borrow_mut();
-                c.main_window = None;
-                c.has_tray
-            };
-            let should_quit = {
+            let has_tray = coord_for_close.borrow().has_tray;
+            let decision = {
                 let s = store_for_close.read(cx);
-                !has_tray || (!s.close_to_tray && !s.is_recording())
+                decide_main_window_close(
+                    has_tray,
+                    s.close_to_tray,
+                    s.is_recording(),
+                    s.has_pending(),
+                )
             };
-            if should_quit {
-                cx.quit();
+            match decision {
+                WindowCloseDecision::KeepOpen => false,
+                WindowCloseDecision::HideToTray => {
+                    coord_for_close.borrow_mut().main_window = None;
+                    true
+                }
+                WindowCloseDecision::QuitApp => {
+                    coord_for_close.borrow_mut().main_window = None;
+                    cx.quit();
+                    true
+                }
             }
-            true
         });
 
         view
@@ -341,12 +357,35 @@ fn open_compact_recorder_window(
         .primary_display()
         .map(|d| d.visible_bounds())
         .unwrap_or_else(|| Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(720.0))));
-    let compact_size = size(px(COMPACT_WINDOW_WIDTH), px(COMPACT_WINDOW_HEIGHT));
-    let margin = px(COMPACT_SCREEN_MARGIN);
-    let origin = point(
-        primary_visible.origin.x + primary_visible.size.width - compact_size.width - margin,
-        primary_visible.origin.y + margin,
+    let primary_rect = RectF {
+        x: f32::from(primary_visible.origin.x),
+        y: f32::from(primary_visible.origin.y),
+        width: f32::from(primary_visible.size.width),
+        height: f32::from(primary_visible.size.height),
+    };
+    let display_rects: Vec<RectF> = cx
+        .displays()
+        .into_iter()
+        .map(|d| {
+            let b = d.visible_bounds();
+            RectF {
+                x: f32::from(b.origin.x),
+                y: f32::from(b.origin.y),
+                width: f32::from(b.size.width),
+                height: f32::from(b.size.height),
+            }
+        })
+        .collect();
+    let saved_pos = store.read(cx).compact_pos;
+    let (ox, oy) = resolve_compact_origin(
+        saved_pos,
+        (COMPACT_WINDOW_WIDTH, COMPACT_WINDOW_HEIGHT),
+        &display_rects,
+        primary_rect,
+        COMPACT_SCREEN_MARGIN,
     );
+    let compact_size = size(px(COMPACT_WINDOW_WIDTH), px(COMPACT_WINDOW_HEIGHT));
+    let origin = point(px(ox), px(oy));
 
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, compact_size))),
@@ -366,17 +405,30 @@ fn open_compact_recorder_window(
     let coord_for_done = Rc::clone(coord);
     let open_task = cx.open_window(options, move |window, cx| {
         let coord_for_close = Rc::clone(&coord_for_build);
-        window.on_window_should_close(cx, move |_, _| {
+        let store_for_close = store_clone.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            let origin = window.window_bounds().get_bounds().origin;
+            let pos = (
+                f32::from(origin.x).round() as i32,
+                f32::from(origin.y).round() as i32,
+            );
+            store_for_close.update(cx, |s, _| s.set_compact_pos(pos, true));
             coord_for_close.borrow_mut().compact_window = None;
             true
         });
         let store_for_expand = store_clone.clone();
         let coord_for_expand = Rc::clone(&coord_for_build);
         let on_expand_main: Rc<dyn Fn(&mut gpui::Window, &mut App)> = Rc::new(move |win, cx| {
+            let origin = win.window_bounds().get_bounds().origin;
+            let pos = (
+                f32::from(origin.x).round() as i32,
+                f32::from(origin.y).round() as i32,
+            );
+            store_for_expand.update(cx, |s, _| s.set_compact_pos(pos, true));
             open_or_focus_main_window(&store_for_expand, &coord_for_expand, cx);
             win.remove_window();
         });
-        cx.new(|cx| new_compact_view(store_clone, on_expand_main, cx))
+        cx.new(|cx| new_compact_view(store_clone, on_expand_main, window, cx))
     });
 
     cx.spawn(async move |_cx| {

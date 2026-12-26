@@ -1,7 +1,7 @@
 use crate::platform::{format_hms_parts, set_window_under_cursor_topmost};
 use crate::state::RecorderStore;
 use crate::ui::components::tooltip_view;
-use crate::ui::icons::{ICON_EXPAND, ICON_PIN, ICON_PIN_OFF, icon};
+use crate::ui::icons::{ICON_ALERT, ICON_EXPAND, ICON_PIN, ICON_PIN_OFF, icon};
 use crate::ui::motion::{MeterBallistics, recording_pulse_animation};
 use crate::ui::tokens::{
     OLED_ACCENT, OLED_HAIRLINE, OLED_SEG_AMBER, OLED_SEG_NOMINAL, OLED_SEG_OFF, OLED_TEXT_BRIGHT,
@@ -9,11 +9,11 @@ use crate::ui::tokens::{
     RADIUS_SM, TEXT_TIMECODE_COMPACT, font_mono,
 };
 use gpui::{
-    AnimationExt as _, Context, Entity, FontWeight, Render, Subscription, Window,
+    AnimationExt as _, Context, Entity, FontWeight, Render, Role, Subscription, Task, Window,
     WindowControlArea, div, prelude::*, px, rgb, rgba,
 };
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const COMPACT_WINDOW_WIDTH: f32 = 344.0;
 pub const COMPACT_WINDOW_HEIGHT: f32 = 76.0;
@@ -21,13 +21,15 @@ pub const COMPACT_SCREEN_MARGIN: f32 = 20.0;
 
 const COMPACT_METER_SEGMENTS: usize = 10;
 
-/// 迷你录音控制条（共享主 RecorderStore，支持拖动、置顶切换、不抢焦点、无缝恢复主窗口）。
+/// 迷你录音控制条（共享主 RecorderStore，支持拖动记忆位置、异常指示、置顶切换、不抢焦点、无缝恢复主窗口）。
 pub struct CompactRecorderView {
     store: Entity<RecorderStore>,
     on_expand_main: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     sys_meter: MeterBallistics,
     mic_meter: MeterBallistics,
     last_meter_tick: Option<Instant>,
+    _bounds_sub: Subscription,
+    _save_pos_task: Option<Task<()>>,
     _store_sub: Subscription,
 }
 
@@ -35,10 +37,30 @@ impl CompactRecorderView {
     pub fn new(
         store: Entity<RecorderStore>,
         on_expand_main: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let store_sub = cx.observe(&store, |_, _, cx| {
             cx.notify();
+        });
+        let bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
+            let origin = window.window_bounds().get_bounds().origin;
+            let pos = (
+                f32::from(origin.x).round() as i32,
+                f32::from(origin.y).round() as i32,
+            );
+            this.store.update(cx, |s, _| s.set_compact_pos(pos, false));
+            // 拖动过程中防抖落盘，松手后 280ms 写入 settings.ini
+            let task = cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(280))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.store.read(cx).persist_compact_pos_now();
+                    view._save_pos_task = None;
+                });
+            });
+            this._save_pos_task = Some(task);
         });
         Self {
             store,
@@ -46,6 +68,8 @@ impl CompactRecorderView {
             sys_meter: MeterBallistics::default(),
             mic_meter: MeterBallistics::default(),
             last_meter_tick: None,
+            _bounds_sub: bounds_sub,
+            _save_pos_task: None,
             _store_sub: store_sub,
         }
     }
@@ -53,12 +77,59 @@ impl CompactRecorderView {
 
 impl Render for CompactRecorderView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (theme, is_recording, has_pending, mic_active, always_on_top, elapsed, sys_lvl, mic_lvl) = {
+        let (
+            theme,
+            is_recording,
+            has_pending,
+            mic_active,
+            always_on_top,
+            elapsed,
+            sys_lvl,
+            mic_lvl,
+            alert_summary,
+        ) = {
             let s = self.store.read(cx);
-            let (sys_lvl, mic_lvl) = if let Some(active) = s.active.as_ref() {
-                (active.metrics.sys_level(), active.metrics.mic_level())
+            let (sys_lvl, mic_lvl, mut alerts) = if let Some(active) = s.active.as_ref() {
+                (
+                    active.metrics.sys_level(),
+                    active.metrics.mic_level(),
+                    active.metrics.warnings_snapshot(),
+                )
             } else {
-                (0.0, 0.0)
+                (0.0, 0.0, Vec::new())
+            };
+            if let Some(pending) = s.pending_save.as_ref() {
+                for w in &pending.warnings {
+                    if !alerts.contains(w) {
+                        alerts.push(w.clone());
+                    }
+                }
+            }
+            if let Some(err) = s.error_message.as_ref()
+                && !alerts.contains(err)
+            {
+                alerts.push(err.clone());
+            }
+            if let Some(dir_err) = s.save_dir_error.as_ref() {
+                let msg = format!(
+                    "保存目录不可用：{}（{}）",
+                    dir_err.failed_dir.display(),
+                    dir_err.detail
+                );
+                if !alerts.contains(&msg) {
+                    alerts.push(msg);
+                }
+            }
+            if s.devices.outputs.is_empty() {
+                let msg = "未检测到可用的系统音频输出设备".to_string();
+                if !alerts.contains(&msg) {
+                    alerts.push(msg);
+                }
+            }
+            let summary = if alerts.is_empty() {
+                None
+            } else {
+                Some(format!("{}\n（点击打开主窗口查看详情）", alerts.join("\n")))
             };
             (
                 s.theme,
@@ -69,6 +140,7 @@ impl Render for CompactRecorderView {
                 s.current_elapsed_secs(),
                 sys_lvl,
                 mic_lvl,
+                summary,
             )
         };
 
@@ -94,6 +166,7 @@ impl Render for CompactRecorderView {
         let (hh, mm, ss) = format_hms_parts(elapsed);
         let on_expand = Rc::clone(&self.on_expand_main);
         let on_expand_after_stop = Rc::clone(&self.on_expand_main);
+        let on_expand_from_alert = Rc::clone(&self.on_expand_main);
 
         let status_dot = div()
             .flex_none()
@@ -251,13 +324,37 @@ impl Render for CompactRecorderView {
                             )),
                     ),
             )
-            // 右侧操作区：主录/停按钮 + 置顶切换 + 恢复完整窗口
+            // 右侧操作区：异常琥珀提示 + 主录/停按钮 + 置顶切换 + 恢复完整窗口
             .child(
                 div()
                     .flex_none()
                     .flex()
                     .items_center()
                     .gap_1p5()
+                    .when_some(alert_summary, |el, msg| {
+                        el.child(
+                            div()
+                                .id("btn-compact-alert")
+                                .role(Role::Button)
+                                .aria_label("录音状态异常，点击打开主窗口查看")
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .rounded(px(RADIUS_SM))
+                                .bg(rgba(0xF59E0B24))
+                                .border_1()
+                                .border_color(rgba(0xF59E0B88))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0xF59E0B3D)))
+                                .tooltip(tooltip_view(p, msg))
+                                .on_click(move |_, window, cx| {
+                                    on_expand_from_alert(window, cx);
+                                })
+                                .child(icon(ICON_ALERT, 14.0, OLED_SEG_AMBER)),
+                        )
+                    })
                     .child(
                         div()
                             .id("btn-compact-record-toggle")

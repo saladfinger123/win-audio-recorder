@@ -1,11 +1,12 @@
 use crate::audio::OutputFormat;
 use crate::ui::motion::{spring_segment, spring_toggle};
 use crate::ui::tokens::{
-    Palette, RADIUS_MD, RADIUS_SM, TEXT_BODY, TEXT_CAPTION, TEXT_LABEL, font_mono, font_ui,
+    Palette, RADIUS_MD, RADIUS_SM, TEXT_BODY, TEXT_CAPTION, TEXT_LABEL, focus_ring_shadows,
+    font_mono, font_ui,
 };
 use gpui::{
-    AnimationExt as _, AnyView, App, Context, FontWeight, Render, SharedString, SpringAnimation,
-    Window, div, prelude::*, px, rgb, rgba,
+    AnimationExt as _, AnyView, App, Context, FontWeight, Render, Role, SharedString,
+    SpringAnimation, Window, div, prelude::*, px, rgb, rgba,
 };
 
 // ============================================================================
@@ -66,6 +67,7 @@ pub(crate) fn keycap(p: Palette, label: &'static str) -> impl IntoElement {
 pub(crate) fn hardware_toggle(
     p: Palette,
     id: &'static str,
+    aria_label: &'static str,
     on: bool,
     interactive: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
@@ -77,13 +79,17 @@ pub(crate) fn hardware_toggle(
 
     div()
         .id(id)
+        .role(Role::Switch)
+        .aria_label(aria_label)
         .flex_none()
         .w(px(36.0))
         .h(px(20.0))
         .rounded_full()
         .when(!interactive, |el| el.opacity(0.45))
         .when(interactive, |el| {
-            el.cursor_pointer()
+            el.tab_index(0)
+                .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
+                .cursor_pointer()
                 .hover(move |s| s.opacity(0.88))
                 .active(move |s| s.opacity(0.76))
                 .on_click(on_click)
@@ -169,6 +175,8 @@ pub(crate) fn format_segmented_control(
                 .child(
                     div()
                         .id("fmt-mp3")
+                        .role(Role::RadioButton)
+                        .aria_label("输出格式 MP3 48kHz")
                         .relative()
                         .w(px(SEGMENT_ITEM_WIDTH))
                         .h_full()
@@ -183,7 +191,9 @@ pub(crate) fn format_segmented_control(
                         }))
                         .text_size(px(TEXT_CAPTION))
                         .when(!locked, |el| {
-                            el.cursor_pointer()
+                            el.tab_index(0)
+                                .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
+                                .cursor_pointer()
                                 .hover(move |s| {
                                     if is_wav {
                                         s.bg(rgb(p.panel_hover))
@@ -206,6 +216,8 @@ pub(crate) fn format_segmented_control(
                 .child(
                     div()
                         .id("fmt-wav")
+                        .role(Role::RadioButton)
+                        .aria_label("输出格式 WAV 16kHz")
                         .relative()
                         .w(px(SEGMENT_ITEM_WIDTH))
                         .h_full()
@@ -220,7 +232,9 @@ pub(crate) fn format_segmented_control(
                         }))
                         .text_size(px(TEXT_CAPTION))
                         .when(!locked, |el| {
-                            el.cursor_pointer()
+                            el.tab_index(0)
+                                .focus_visible(move |s| s.shadow(focus_ring_shadows(p)))
+                                .cursor_pointer()
                                 .hover(move |s| {
                                     if !is_wav {
                                         s.bg(rgb(p.panel_hover))

@@ -292,7 +292,7 @@ impl ReminderCardView {
                                     .flex_none()
                                     .font(font_mono(FontWeight::BOLD))
                                     .text_size(px(TEXT_CAPTION))
-                                    .text_color(rgb(p.accent))
+                                    .text_color(rgb(p.accent_text))
                                     .child(code),
                             )
                             .child(
@@ -389,13 +389,13 @@ impl ReminderCardView {
                                 .w(px(8.0))
                                 .h(px(8.0))
                                 .rounded_full()
-                                .bg(rgb(0xFAF9F6)),
+                                .bg(rgb(p.on_accent_fg)),
                         )
                         .child(
                             div()
                                 .font(font_ui(FontWeight::SEMIBOLD))
                                 .text_size(px(TEXT_BODY))
-                                .text_color(rgb(0xFAF9F6))
+                                .text_color(rgb(p.on_accent_fg))
                                 .child("一键开始录制"),
                         ),
                 )
@@ -633,7 +633,7 @@ impl Render for UpdateCardView {
                                                     .flex_none()
                                                     .font(font_mono(FontWeight::BOLD))
                                                     .text_size(px(TEXT_CAPTION))
-                                                    .text_color(rgb(p.accent))
+                                                    .text_color(rgb(p.accent_text))
                                                     .child("UPDATE"),
                                             )
                                             .child(
@@ -705,12 +705,12 @@ impl Render for UpdateCardView {
                                     .on_click(move |_, window, cx| {
                                         on_start_update(window, cx);
                                     })
-                                    .child(icon(ICON_DOWNLOAD, 14.0, 0xFAF9F6))
+                                    .child(icon(ICON_DOWNLOAD, 14.0, p.on_accent_fg))
                                     .child(
                                         div()
                                             .font(font_ui(FontWeight::SEMIBOLD))
                                             .text_size(px(TEXT_BODY))
-                                            .text_color(rgb(0xFAF9F6))
+                                            .text_color(rgb(p.on_accent_fg))
                                             .child("一键更新"),
                                     ),
                             )

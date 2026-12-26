@@ -97,6 +97,12 @@ pub(crate) struct Palette {
     pub accent_active: u32,
     pub accent_tint: u32,
     pub accent_border: u32,
+    /// 橘红按钮底色上的高对比前景（WCAG AA >= 4.5:1）。
+    pub on_accent_fg: u32,
+    /// 机身/面板浅底上的橘红强调文字色（Field 下深橘，Obsidian 下保持 #FF4D00）。
+    pub accent_text: u32,
+    /// 机身/面板上的 HOLD 琥珀文字色（Field 下深琥珀 >= 4.5:1，Obsidian 下保持 #F59E0B）。
+    pub hold_text: u32,
     pub action_bg: u32,
     pub action_hover: u32,
     pub action_active: u32,
@@ -143,6 +149,9 @@ impl Palette {
                 accent_active: 0xCC3D00,
                 accent_tint: 0xFF4D001A,
                 accent_border: 0xFF4D0066,
+                on_accent_fg: 0x18181B,
+                accent_text: 0xB03400,
+                hold_text: 0x8A5600,
                 action_bg: 0x18181B,
                 action_hover: 0x2B2B30,
                 action_active: 0x0F0F12,
@@ -185,6 +194,9 @@ impl Palette {
                 accent_active: 0xD94100,
                 accent_tint: 0xFF4D0024,
                 accent_border: 0xFF4D0077,
+                on_accent_fg: 0x18181B,
+                accent_text: 0xFF4D00,
+                hold_text: 0xF59E0B,
                 action_bg: 0xECECE8,
                 action_hover: 0xDCDCD6,
                 action_active: 0xCBCBC5,
@@ -238,6 +250,9 @@ impl Palette {
             accent_active: lerp_rgb(from.accent_active, to.accent_active, t),
             accent_tint: lerp_rgba(from.accent_tint, to.accent_tint, t),
             accent_border: lerp_rgba(from.accent_border, to.accent_border, t),
+            on_accent_fg: lerp_rgb(from.on_accent_fg, to.on_accent_fg, t),
+            accent_text: lerp_rgb(from.accent_text, to.accent_text, t),
+            hold_text: lerp_rgb(from.hold_text, to.hold_text, t),
             action_bg: lerp_rgb(from.action_bg, to.action_bg, t),
             action_hover: lerp_rgb(from.action_hover, to.action_hover, t),
             action_active: lerp_rgb(from.action_active, to.action_active, t),
@@ -372,6 +387,17 @@ pub(crate) fn tactile_well_shadows(p: Palette) -> Vec<BoxShadow> {
     ]
 }
 
+/// 键盘导航 `:focus-visible` 外框焦点环（无布局位移）。
+pub(crate) fn focus_ring_shadows(p: Palette) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: gpui::rgb(p.accent).into(),
+        offset: point(px(0.0), px(0.0)),
+        blur_radius: px(0.0),
+        spread_radius: px(2.0),
+        inset: false,
+    }]
+}
+
 // OLED 内部恒定高对比度读数色板
 pub(crate) const OLED_TEXT_BRIGHT: u32 = 0xF4F4F1;
 pub(crate) const OLED_TEXT_STANDBY: u32 = 0xD6D8DE;
@@ -389,3 +415,65 @@ pub(crate) const OLED_SEG_NOMINAL: u32 = 0x9BC2A8;
 pub(crate) const OLED_SEG_AMBER: u32 = 0xF59E0B;
 pub(crate) const OLED_SEG_SUCCESS: u32 = 0x6EC497;
 pub(crate) const OLED_ACCENT: u32 = 0xFF4D00;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn srgb_channel_to_linear(c: u8) -> f64 {
+        let v = c as f64 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn relative_luminance(rgb_hex: u32) -> f64 {
+        let r = ((rgb_hex >> 16) & 0xFF) as u8;
+        let g = ((rgb_hex >> 8) & 0xFF) as u8;
+        let b = (rgb_hex & 0xFF) as u8;
+        0.2126 * srgb_channel_to_linear(r)
+            + 0.7152 * srgb_channel_to_linear(g)
+            + 0.0722 * srgb_channel_to_linear(b)
+    }
+
+    fn contrast_ratio(fg: u32, bg: u32) -> f64 {
+        let l1 = relative_luminance(fg);
+        let l2 = relative_luminance(bg);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn test_wcag_aa_contrast_both_themes() {
+        for mode in [ThemeMode::Field, ThemeMode::Obsidian] {
+            let p = Palette::for_theme(mode);
+            let pairs: &[(&str, u32, u32)] = &[
+                ("text_primary on chassis", p.text_primary, p.chassis_bg),
+                ("text_secondary on chassis", p.text_secondary, p.chassis_bg),
+                ("text_muted on chassis", p.text_muted, p.chassis_bg),
+                ("text_primary on panel", p.text_primary, p.panel_bg),
+                ("text_secondary on panel", p.text_secondary, p.panel_bg),
+                ("on_accent_fg on accent", p.on_accent_fg, p.accent),
+                ("accent_text on chassis", p.accent_text, p.chassis_bg),
+                ("accent_text on panel", p.accent_text, p.panel_bg),
+                ("hold_text on chassis", p.hold_text, p.chassis_bg),
+                ("hold_text on panel", p.hold_text, p.panel_bg),
+                ("action_fg on action_bg", p.action_fg, p.action_bg),
+                ("success_fg on success_bg", p.success_fg, p.success_bg),
+                ("warn_fg on warn_bg", p.warn_fg, p.warn_bg),
+                ("err_fg on err_bg", p.err_fg, p.err_bg),
+                ("tooltip_fg on tooltip_bg", p.tooltip_fg, p.tooltip_bg),
+                ("OLED accent on oled_bg", OLED_ACCENT, p.oled_bg),
+            ];
+            for &(label, fg, bg) in pairs {
+                let ratio = contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "[{mode:?}] {label} contrast {ratio:.2} < 4.50 (fg=0x{fg:06X}, bg=0x{bg:06X})"
+                );
+            }
+        }
+    }
+}

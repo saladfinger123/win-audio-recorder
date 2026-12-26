@@ -28,6 +28,7 @@ pub(crate) const ICON_EXPAND: &str = "icons/expand.svg";
 pub(crate) const ICON_PIN: &str = "icons/pin.svg";
 pub(crate) const ICON_PIN_OFF: &str = "icons/pin-off.svg";
 pub(crate) const ICON_DOWNLOAD: &str = "icons/download.svg";
+pub(crate) const ICON_ALERT: &str = "icons/alert.svg";
 
 pub(crate) const EMBEDDED_ICONS: &[(&str, &[u8])] = &[
     (
@@ -121,6 +122,10 @@ pub(crate) const EMBEDDED_ICONS: &[(&str, &[u8])] = &[
     (
         ICON_DOWNLOAD,
         br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.4V10.2"/><path d="M5.2 7.6L8 10.4L10.8 7.6"/><path d="M2.6 12.6H13.4"/></svg>"##,
+    ),
+    (
+        ICON_ALERT,
+        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.3L13.8 12.8H2.2L8 2.3Z"/><path d="M8 6.3V9.3"/><path d="M8 11.2V11.3"/></svg>"##,
     ),
 ];
 
