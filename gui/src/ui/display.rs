@@ -1,11 +1,12 @@
 use crate::audio::OutputFormat;
-use crate::platform::{format_hms_parts, format_size};
+use crate::platform::format_size;
 use crate::ui::components::{format_code, keycap};
 use crate::ui::fx::{
-    OledWaveformRenderState, Spark, paint_oled_fx_overlay, paint_oled_waveform,
+    DigitRollSnapshot, DigitSlotView, OledWaveformRenderState, Spark, paint_oled_fx_overlay,
+    paint_oled_waveform,
 };
 use crate::ui::motion::{
-    DURATION_STATE_MS, MeterBallistics, enter_animation, recording_pulse_animation,
+    DURATION_STATE_MS, MeterBallistics, ease_out_cubic, enter_animation, recording_pulse_animation,
 };
 use crate::ui::tokens::{
     OLED_ACCENT, OLED_HAIRLINE, OLED_SEG_AMBER, OLED_SEG_NOMINAL, OLED_SEG_OFF, OLED_SEG_SUCCESS,
@@ -36,7 +37,7 @@ pub(crate) fn render_oled_viewport(
     has_saved: bool,
     format: OutputFormat,
     mic_state: MicChannelState,
-    elapsed_secs: f64,
+    timecode: DigitRollSnapshot,
     live_bytes: u64,
     sys_meter: MeterBallistics,
     mic_meter: MeterBallistics,
@@ -84,9 +85,8 @@ pub(crate) fn render_oled_viewport(
         oled_dot.into_any_element()
     };
 
-    let (hh, mm, ss) = format_hms_parts(elapsed_secs);
     // 百小时以上稍微收窄字号避免时间码裁切
-    let timecode_size = if hh.len() > 2 {
+    let timecode_size = if timecode.hh_len > 2 {
         TEXT_TIMECODE - 6.0
     } else {
         TEXT_TIMECODE
@@ -176,21 +176,21 @@ pub(crate) fn render_oled_viewport(
                         .child(right_readout),
                 ),
         )
-        // 第一视觉焦点：50px 等宽分色冒号时间码
+        // 第一视觉焦点：50px 等宽分色冒号时间码（M6 仅变化位 180ms 向上滚动换位）
         .child(
             div()
                 .py_0p5()
                 .flex()
-                .items_baseline()
+                .items_center()
                 .justify_center()
-                .font(font_mono(FontWeight::MEDIUM))
-                .text_size(px(timecode_size))
-                .line_height(px(timecode_size + 4.0))
-                .child(div().text_color(rgb(digit_color)).child(hh))
-                .child(div().px(px(1.0)).text_color(rgb(colon_color)).child(":"))
-                .child(div().text_color(rgb(digit_color)).child(mm))
-                .child(div().px(px(1.0)).text_color(rgb(colon_color)).child(":"))
-                .child(div().text_color(rgb(digit_color)).child(ss)),
+                .child(render_rolling_timecode(
+                    timecode,
+                    timecode_size,
+                    timecode_size + 4.0,
+                    digit_color,
+                    colon_color,
+                    1.0,
+                )),
         )
         // 48 柱实时 / 余辉 / 封存声波（单 canvas 绘制，含中心基准线、亚像素滚屏、残影与扫描线）
         .child(render_oled_waveform(waveform_fx, wf_abs_center_for_wave))
@@ -262,6 +262,105 @@ pub(crate) fn render_oled_viewport(
             )
             .absolute()
             .inset_0(),
+        )
+}
+
+fn render_digit_cell(
+    slot: DigitSlotView,
+    digit_w: f32,
+    line_height: f32,
+    digit_color: u32,
+) -> impl IntoElement {
+    let cell = div()
+        .relative()
+        .w(px(digit_w))
+        .h(px(line_height))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(rgb(digit_color));
+
+    if let Some(raw_t) = slot.roll_t {
+        let t = ease_out_cubic(raw_t);
+        let travel = line_height * 0.62;
+        cell.child(
+            div()
+                .absolute()
+                .inset_0()
+                .top(px(-t * travel))
+                .opacity((1.0 - t).clamp(0.0, 1.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(slot.prev.to_string()),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .top(px((1.0 - t) * travel))
+                .opacity(t.clamp(0.0, 1.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(slot.curr.to_string()),
+        )
+        .into_any_element()
+    } else {
+        cell.child(slot.curr.to_string()).into_any_element()
+    }
+}
+
+/// M6 共享滚动时间码组件（主窗口 OLED 与迷你条共用）：变化位 180ms 向上滚动换位，未变位静止。
+pub(crate) fn render_rolling_timecode(
+    snapshot: DigitRollSnapshot,
+    font_size: f32,
+    line_height: f32,
+    digit_color: u32,
+    colon_color: u32,
+    colon_pad_x: f32,
+) -> impl IntoElement {
+    let digit_w = (font_size * 0.62).ceil();
+    let colon = move || {
+        div()
+            .h(px(line_height))
+            .px(px(colon_pad_x))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(rgb(colon_color))
+            .child(":")
+    };
+
+    div()
+        .flex()
+        .items_center()
+        .font(font_mono(FontWeight::MEDIUM))
+        .text_size(px(font_size))
+        .line_height(px(line_height))
+        .children(
+            snapshot
+                .hh()
+                .iter()
+                .copied()
+                .map(|s| render_digit_cell(s, digit_w, line_height, digit_color)),
+        )
+        .child(colon())
+        .children(
+            snapshot
+                .mm()
+                .iter()
+                .copied()
+                .map(|s| render_digit_cell(s, digit_w, line_height, digit_color)),
+        )
+        .child(colon())
+        .children(
+            snapshot
+                .ss()
+                .iter()
+                .copied()
+                .map(|s| render_digit_cell(s, digit_w, line_height, digit_color)),
         )
 }
 

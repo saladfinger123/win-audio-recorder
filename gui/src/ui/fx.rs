@@ -1,8 +1,10 @@
 use crate::audio::WAVEFORM_BARS;
 use crate::ui::motion::{
-    AFTERGLOW_DECAY_PER_SEC, DURATION_BOOT_MS, DURATION_DISCARD_FADE_MS, DURATION_FREEZE_MS,
-    DURATION_HALO_RETRACT_MS, DURATION_IGNITION_RING_DELAY_MS, DURATION_IGNITION_RING_MS,
-    DURATION_SAVE_CONVERGE_MS, WAVEFORM_BAR_INTERVAL_SECS, WAVEFORM_FRAMES_PER_BAR, ease_in_quad,
+    AFTERGLOW_DECAY_PER_SEC, DURATION_BOOT_MS, DURATION_CHEVRON_MS, DURATION_DIGIT_ROLL_MS,
+    DURATION_DISCARD_FADE_MS, DURATION_FREEZE_MS, DURATION_HALO_RETRACT_MS,
+    DURATION_IGNITION_RING_DELAY_MS, DURATION_IGNITION_RING_MS, DURATION_ROUTING_STAGGER_MS,
+    DURATION_ROUTING_TOTAL_MAX_MS, DURATION_SAVE_CONVERGE_MS, DURATION_THEME_MS,
+    WAVEFORM_BAR_INTERVAL_SECS, WAVEFORM_FRAMES_PER_BAR, ease_in_out_cubic, ease_in_quad,
     ease_out_cubic,
 };
 use crate::ui::tokens::{
@@ -31,6 +33,13 @@ pub(crate) enum FxEventKind {
     Freeze,
     Save,
     Discard,
+    ThemeSweep,
+    RoutingExpand,
+    RoutingChevron,
+    OutputPicker,
+    OutputChevron,
+    InputPicker,
+    InputChevron,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -40,6 +49,13 @@ pub(crate) struct FxEventTimeline {
     freeze: Option<Instant>,
     save: Option<Instant>,
     discard: Option<Instant>,
+    theme_sweep: Option<Instant>,
+    routing_expand: Option<Instant>,
+    routing_chevron: Option<Instant>,
+    output_picker: Option<Instant>,
+    output_chevron: Option<Instant>,
+    input_picker: Option<Instant>,
+    input_chevron: Option<Instant>,
 }
 
 impl FxEventTimeline {
@@ -48,30 +64,22 @@ impl FxEventTimeline {
             // 减少动态效果模式下不武装任何装饰事件，保持终态且零帧刷新
             match kind {
                 FxEventKind::Boot => self.boot = None,
-                FxEventKind::Ignition => {
+                FxEventKind::Ignition
+                | FxEventKind::Freeze
+                | FxEventKind::Save
+                | FxEventKind::Discard => {
                     self.ignition = None;
                     self.freeze = None;
                     self.save = None;
                     self.discard = None;
                 }
-                FxEventKind::Freeze => {
-                    self.ignition = None;
-                    self.freeze = None;
-                    self.save = None;
-                    self.discard = None;
-                }
-                FxEventKind::Save => {
-                    self.ignition = None;
-                    self.freeze = None;
-                    self.save = None;
-                    self.discard = None;
-                }
-                FxEventKind::Discard => {
-                    self.ignition = None;
-                    self.freeze = None;
-                    self.save = None;
-                    self.discard = None;
-                }
+                FxEventKind::ThemeSweep => self.theme_sweep = None,
+                FxEventKind::RoutingExpand => self.routing_expand = None,
+                FxEventKind::RoutingChevron => self.routing_chevron = None,
+                FxEventKind::OutputPicker => self.output_picker = None,
+                FxEventKind::OutputChevron => self.output_chevron = None,
+                FxEventKind::InputPicker => self.input_picker = None,
+                FxEventKind::InputChevron => self.input_chevron = None,
             }
             return;
         }
@@ -105,6 +113,27 @@ impl FxEventTimeline {
                 self.save = None;
                 self.discard = Some(now);
             }
+            FxEventKind::ThemeSweep => {
+                self.theme_sweep = Some(now);
+            }
+            FxEventKind::RoutingExpand => {
+                self.routing_expand = Some(now);
+            }
+            FxEventKind::RoutingChevron => {
+                self.routing_chevron = Some(now);
+            }
+            FxEventKind::OutputPicker => {
+                self.output_picker = Some(now);
+            }
+            FxEventKind::OutputChevron => {
+                self.output_chevron = Some(now);
+            }
+            FxEventKind::InputPicker => {
+                self.input_picker = Some(now);
+            }
+            FxEventKind::InputChevron => {
+                self.input_chevron = Some(now);
+            }
         }
     }
 
@@ -114,6 +143,13 @@ impl FxEventTimeline {
         self.freeze = None;
         self.save = None;
         self.discard = None;
+        self.theme_sweep = None;
+        self.routing_expand = None;
+        self.routing_chevron = None;
+        self.output_picker = None;
+        self.output_chevron = None;
+        self.input_picker = None;
+        self.input_chevron = None;
     }
 
     fn slot(&self, kind: FxEventKind) -> Option<Instant> {
@@ -123,6 +159,13 @@ impl FxEventTimeline {
             FxEventKind::Freeze => self.freeze,
             FxEventKind::Save => self.save,
             FxEventKind::Discard => self.discard,
+            FxEventKind::ThemeSweep => self.theme_sweep,
+            FxEventKind::RoutingExpand => self.routing_expand,
+            FxEventKind::RoutingChevron => self.routing_chevron,
+            FxEventKind::OutputPicker => self.output_picker,
+            FxEventKind::OutputChevron => self.output_chevron,
+            FxEventKind::InputPicker => self.input_picker,
+            FxEventKind::InputChevron => self.input_chevron,
         }
     }
 
@@ -133,6 +176,13 @@ impl FxEventTimeline {
             FxEventKind::Freeze => DURATION_FREEZE_MS.max(DURATION_HALO_RETRACT_MS),
             FxEventKind::Save => DURATION_SAVE_CONVERGE_MS,
             FxEventKind::Discard => DURATION_DISCARD_FADE_MS,
+            FxEventKind::ThemeSweep => DURATION_THEME_MS,
+            FxEventKind::RoutingExpand | FxEventKind::OutputPicker | FxEventKind::InputPicker => {
+                DURATION_ROUTING_TOTAL_MAX_MS
+            }
+            FxEventKind::RoutingChevron
+            | FxEventKind::OutputChevron
+            | FxEventKind::InputChevron => DURATION_CHEVRON_MS,
         }
     }
 
@@ -210,6 +260,48 @@ impl FxEventTimeline {
             self.discard = None;
             discard_ended = true;
         }
+        if self
+            .theme_sweep
+            .is_some_and(|s| now.saturating_duration_since(s) >= Duration::from_millis(Self::total_duration_ms(FxEventKind::ThemeSweep)))
+        {
+            self.theme_sweep = None;
+        }
+        if self
+            .routing_expand
+            .is_some_and(|s| now.saturating_duration_since(s) >= Duration::from_millis(Self::total_duration_ms(FxEventKind::RoutingExpand)))
+        {
+            self.routing_expand = None;
+        }
+        if self
+            .routing_chevron
+            .is_some_and(|s| now.saturating_duration_since(s) >= Duration::from_millis(Self::total_duration_ms(FxEventKind::RoutingChevron)))
+        {
+            self.routing_chevron = None;
+        }
+        if self
+            .output_picker
+            .is_some_and(|s| now.saturating_duration_since(s) >= Duration::from_millis(Self::total_duration_ms(FxEventKind::OutputPicker)))
+        {
+            self.output_picker = None;
+        }
+        if self
+            .output_chevron
+            .is_some_and(|s| now.saturating_duration_since(s) >= Duration::from_millis(Self::total_duration_ms(FxEventKind::OutputChevron)))
+        {
+            self.output_chevron = None;
+        }
+        if self
+            .input_picker
+            .is_some_and(|s| now.saturating_duration_since(s) >= Duration::from_millis(Self::total_duration_ms(FxEventKind::InputPicker)))
+        {
+            self.input_picker = None;
+        }
+        if self
+            .input_chevron
+            .is_some_and(|s| now.saturating_duration_since(s) >= Duration::from_millis(Self::total_duration_ms(FxEventKind::InputChevron)))
+        {
+            self.input_chevron = None;
+        }
         (save_ended, discard_ended)
     }
 
@@ -220,10 +312,231 @@ impl FxEventTimeline {
             FxEventKind::Freeze,
             FxEventKind::Save,
             FxEventKind::Discard,
+            FxEventKind::ThemeSweep,
+            FxEventKind::RoutingExpand,
+            FxEventKind::RoutingChevron,
+            FxEventKind::OutputPicker,
+            FxEventKind::OutputChevron,
+            FxEventKind::InputPicker,
+            FxEventKind::InputChevron,
         ]
         .into_iter()
         .any(|k| self.progress(k, now, Self::total_duration_ms(k)).is_some())
     }
+
+    /// 返回事件已流逝毫秒数（仅在 `[0, total_duration_ms)` 活跃窗口内返回 `Some`）。
+    pub(crate) fn elapsed_ms(&self, kind: FxEventKind, now: Instant) -> Option<f32> {
+        let start = self.slot(kind)?;
+        let elapsed = now.saturating_duration_since(start).as_secs_f32() * 1000.0;
+        let max_ms = Self::total_duration_ms(kind) as f32;
+        if elapsed < max_ms {
+            Some(elapsed)
+        } else {
+            None
+        }
+    }
+}
+
+// ============================================================================
+// 1b. M6 时间码单数字滚动状态机（仅变化位向上滚动 180ms，未变位纹丝不动）
+// ============================================================================
+
+const MAX_TIMECODE_DIGITS: usize = 10;
+
+#[derive(Debug, Clone, Copy)]
+struct DigitSlot {
+    current: char,
+    previous: char,
+    changed_at: Option<Instant>,
+}
+
+impl Default for DigitSlot {
+    fn default() -> Self {
+        Self {
+            current: '0',
+            previous: '0',
+            changed_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DigitSlotView {
+    pub prev: char,
+    pub curr: char,
+    /// `Some(0.0..1.0)` 表示该位正在滚动，`None` 表示静止。
+    pub roll_t: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DigitRollSnapshot {
+    pub slots: [DigitSlotView; MAX_TIMECODE_DIGITS],
+    pub hh_len: usize,
+    pub total_len: usize,
+}
+
+impl DigitRollSnapshot {
+    pub(crate) fn hh(&self) -> &[DigitSlotView] {
+        &self.slots[..self.hh_len]
+    }
+
+    pub(crate) fn mm(&self) -> &[DigitSlotView] {
+        &self.slots[self.hh_len..self.hh_len + 2]
+    }
+
+    pub(crate) fn ss(&self) -> &[DigitSlotView] {
+        &self.slots[self.hh_len + 2..self.total_len]
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DigitRoller {
+    slots: [DigitSlot; MAX_TIMECODE_DIGITS],
+    hh_len: usize,
+    total_len: usize,
+    initialized: bool,
+}
+
+impl Default for DigitRoller {
+    fn default() -> Self {
+        Self {
+            slots: [DigitSlot::default(); MAX_TIMECODE_DIGITS],
+            hh_len: 2,
+            total_len: 6,
+            initialized: false,
+        }
+    }
+}
+
+impl DigitRoller {
+    /// 喂入最新 `(hh, mm, ss)` 读数，仅对发生数值变化的位启动 180ms 滚动。
+    pub(crate) fn update(
+        &mut self,
+        hh: &str,
+        mm: &str,
+        ss: &str,
+        now: Instant,
+        reduce_motion: bool,
+    ) {
+        let mut buf = ['0'; MAX_TIMECODE_DIGITS];
+        let mut len = 0usize;
+        let hh_len = hh.chars().count().min(MAX_TIMECODE_DIGITS - 4);
+        for ch in hh.chars().take(hh_len).chain(mm.chars().take(2)).chain(ss.chars().take(2)) {
+            if len < MAX_TIMECODE_DIGITS {
+                buf[len] = ch;
+                len += 1;
+            }
+        }
+        if len < 6 {
+            return;
+        }
+
+        if !self.initialized || self.total_len != len || self.hh_len != hh_len {
+            self.hh_len = hh_len;
+            self.total_len = len;
+            for i in 0..len {
+                self.slots[i] = DigitSlot {
+                    current: buf[i],
+                    previous: buf[i],
+                    changed_at: None,
+                };
+            }
+            self.initialized = true;
+            return;
+        }
+
+        let dur = Duration::from_millis(DURATION_DIGIT_ROLL_MS);
+        for i in 0..len {
+            let slot = &mut self.slots[i];
+            if buf[i] != slot.current {
+                slot.previous = slot.current;
+                slot.current = buf[i];
+                slot.changed_at = if reduce_motion { None } else { Some(now) };
+            } else if slot
+                .changed_at
+                .is_some_and(|at| reduce_motion || now.saturating_duration_since(at) >= dur)
+            {
+                slot.changed_at = None;
+            }
+        }
+    }
+
+    pub(crate) fn prune_expired(&mut self, now: Instant) {
+        let dur = Duration::from_millis(DURATION_DIGIT_ROLL_MS);
+        for slot in &mut self.slots[..self.total_len] {
+            if slot
+                .changed_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= dur)
+            {
+                slot.changed_at = None;
+            }
+        }
+    }
+
+    pub(crate) fn is_active(&self, now: Instant) -> bool {
+        let dur = Duration::from_millis(DURATION_DIGIT_ROLL_MS);
+        self.slots[..self.total_len].iter().any(|s| {
+            s.changed_at
+                .is_some_and(|at| now.saturating_duration_since(at) < dur)
+        })
+    }
+
+    pub(crate) fn snapshot(&self, now: Instant) -> DigitRollSnapshot {
+        let dur_secs = DURATION_DIGIT_ROLL_MS as f32 / 1000.0;
+        let mut views = [DigitSlotView {
+            prev: '0',
+            curr: '0',
+            roll_t: None,
+        }; MAX_TIMECODE_DIGITS];
+        for i in 0..self.total_len {
+            let s = self.slots[i];
+            let roll_t = s.changed_at.and_then(|at| {
+                let elapsed = now.saturating_duration_since(at).as_secs_f32();
+                if elapsed < dur_secs {
+                    Some((elapsed / dur_secs).clamp(0.0, 1.0))
+                } else {
+                    None
+                }
+            });
+            views[i] = DigitSlotView {
+                prev: s.previous,
+                curr: s.current,
+                roll_t,
+            };
+        }
+        DigitRollSnapshot {
+            slots: views,
+            hh_len: self.hh_len,
+            total_len: self.total_len,
+        }
+    }
+}
+
+/// M8 列表行错峰入场计算：间隔 30ms（行数过多时自动压缩步长），总长严格不超过 260ms。
+/// 返回 `(opacity, y_offset_px)`，其中 `y_offset_px` 从 `6.0 -> 0.0`（用于 `Position::Relative` 的 `top`，绝不改变布局高度）。
+pub(crate) fn stagger_row_motion(
+    elapsed_ms: Option<f32>,
+    row_idx: usize,
+    total_rows: usize,
+    reduce_motion: bool,
+) -> (f32, f32) {
+    if reduce_motion {
+        return (1.0, 0.0);
+    }
+    let Some(elapsed) = elapsed_ms else {
+        return (1.0, 0.0);
+    };
+    let row_dur = 140.0_f32;
+    let max_stagger_span = (DURATION_ROUTING_TOTAL_MAX_MS as f32 - row_dur).max(0.0);
+    let step = if total_rows <= 1 {
+        0.0
+    } else {
+        (max_stagger_span / (total_rows - 1) as f32).min(DURATION_ROUTING_STAGGER_MS as f32)
+    };
+    let delay = (row_idx as f32 * step).min(max_stagger_span);
+    let local = ((elapsed - delay) / row_dur).clamp(0.0, 1.0);
+    let eased = ease_out_cubic(local);
+    (eased, (1.0 - eased) * 6.0)
 }
 
 // ============================================================================
@@ -263,6 +576,7 @@ impl SparkSystem {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.len
     }
@@ -1133,6 +1447,261 @@ pub(crate) fn paint_animated_checkmark(
     }
 }
 
+// ============================================================================
+// 6. P1 Canvas 绘制：M7 机身淡橘光带横扫 / M9 迷你条底边声控光带与状态闪过 / M10 提醒卡片描边走光与冲击环
+// ============================================================================
+
+/// M7 主题切换：一道 96px 宽的淡橘光带在 420ms 内横扫整个机身（克制低透明，无整窗闪烁）。
+pub(crate) fn paint_theme_sweep(bounds: Bounds<Pixels>, progress: f32, window: &mut Window) {
+    let u = ease_in_out_cubic(progress.clamp(0.0, 1.0));
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w <= 2.0 || h <= 2.0 {
+        return;
+    }
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+
+    let band_w = 96.0_f32;
+    let half_w = band_w * 0.5;
+    let band_left = ox - band_w + (w + band_w * 2.0) * u;
+    let peak_alpha = 0.22_f32 * (1.0 - (u - 0.5).abs() * 0.4);
+
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        // 左半段：透明 -> 淡橘
+        window.paint_quad(quad(
+            Bounds::new(point(px(band_left), px(oy)), size(px(half_w + 0.5), px(h))),
+            px(0.0),
+            linear_gradient(
+                90.0,
+                linear_color_stop(hsla_from_rgb_alpha(OLED_ACCENT, 0.0), 0.0),
+                linear_color_stop(hsla_from_rgb_alpha(OLED_ACCENT, peak_alpha), 1.0),
+            ),
+            px(0.0),
+            gpui::transparent_black(),
+            Default::default(),
+        ));
+        // 右半段：淡橘 -> 透明
+        window.paint_quad(quad(
+            Bounds::new(point(px(band_left + half_w), px(oy)), size(px(half_w), px(h))),
+            px(0.0),
+            linear_gradient(
+                90.0,
+                linear_color_stop(hsla_from_rgb_alpha(OLED_ACCENT, peak_alpha), 0.0),
+                linear_color_stop(hsla_from_rgb_alpha(OLED_ACCENT, 0.0), 1.0),
+            ),
+            px(0.0),
+            gpui::transparent_black(),
+            Default::default(),
+        ));
+    });
+}
+
+/// M9 迷你条底边 2px 光带：录音中宽度与亮度随电平变化；开始/停录/保存时各闪过一次对应颜色。
+pub(crate) fn paint_compact_bottom_ribbon(
+    bounds: Bounds<Pixels>,
+    is_recording: bool,
+    level: f32,
+    flash: Option<(u32, f32)>,
+    reduce_motion: bool,
+    window: &mut Window,
+) {
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w <= 2.0 || h <= 0.5 {
+        return;
+    }
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+
+    if reduce_motion {
+        // 减少动态效果：录音时仅保留静态 2px 橘红细线，无呼吸/闪烁
+        if is_recording {
+            window.paint_quad(quad(
+                bounds,
+                px(0.0),
+                hsla_from_rgb_alpha(OLED_ACCENT, 0.55),
+                px(0.0),
+                gpui::transparent_black(),
+                Default::default(),
+            ));
+        }
+        return;
+    }
+
+    // 1. 录音中实时声控 2px 居中光带
+    if is_recording {
+        let lvl = level.clamp(0.0, 1.0);
+        let ribbon_w = w * (0.16 + 0.84 * lvl);
+        let half_w = ribbon_w * 0.5;
+        let left = ox + (w - ribbon_w) * 0.5;
+        let alpha = 0.24 + 0.76 * lvl;
+
+        window.paint_quad(quad(
+            Bounds::new(point(px(left), px(oy)), size(px(half_w + 0.5), px(h))),
+            px(0.0),
+            linear_gradient(
+                90.0,
+                linear_color_stop(hsla_from_rgb_alpha(OLED_ACCENT, 0.0), 0.0),
+                linear_color_stop(hsla_from_rgb_alpha(OLED_ACCENT, alpha), 1.0),
+            ),
+            px(0.0),
+            gpui::transparent_black(),
+            Default::default(),
+        ));
+        window.paint_quad(quad(
+            Bounds::new(point(px(left + half_w), px(oy)), size(px(half_w), px(h))),
+            px(0.0),
+            linear_gradient(
+                90.0,
+                linear_color_stop(hsla_from_rgb_alpha(OLED_ACCENT, alpha), 0.0),
+                linear_color_stop(hsla_from_rgb_alpha(OLED_ACCENT, 0.0), 1.0),
+            ),
+            px(0.0),
+            gpui::transparent_black(),
+            Default::default(),
+        ));
+    }
+
+    // 2. 状态切换对应颜色闪过（开始橘红 / 停录琥珀 / 保存绿）
+    if let Some((color_hex, t)) = flash {
+        let u = t.clamp(0.0, 1.0);
+        let expand = ease_out_cubic((u / 0.35).clamp(0.0, 1.0));
+        let alpha = (1.0 - ease_in_quad(u)) * 0.95;
+        let fw = w * expand;
+        let left = ox + (w - fw) * 0.5;
+        if fw > 1.0 && alpha > 0.01 {
+            window.paint_quad(quad(
+                Bounds::new(point(px(left), px(oy)), size(px(fw), px(h))),
+                px(0.0),
+                hsla_from_rgb_alpha(color_hex, alpha),
+                px(0.0),
+                gpui::transparent_black(),
+                Default::default(),
+            ));
+        }
+    }
+}
+
+/// 沿矩形四边按周长参数 `s ∈ [0, 1)` 采样坐标（顺时针：顶→右→底→左）。
+fn rect_perimeter_point(ox: f32, oy: f32, w: f32, h: f32, s: f32) -> (f32, f32) {
+    let perim = 2.0 * (w + h);
+    let d = s.rem_euclid(1.0) * perim;
+    if d <= w {
+        (ox + d, oy)
+    } else if d <= w + h {
+        (ox + w, oy + (d - w))
+    } else if d <= 2.0 * w + h {
+        (ox + w - (d - w - h), oy + h)
+    } else {
+        (ox, oy + h - (d - 2.0 * w - h))
+    }
+}
+
+/// M10 会议提醒卡片叠加画布：橘红光沿边框顺时针走一圈后停住 + 点「开始录制」时扩散一圈冲击环。
+pub(crate) fn paint_reminder_overlay(
+    bounds: Bounds<Pixels>,
+    border_orbit_t: Option<f32>,
+    ripple_t: Option<f32>,
+    reduce_motion: bool,
+    window: &mut Window,
+) {
+    if reduce_motion {
+        return;
+    }
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w <= 4.0 || h <= 4.0 {
+        return;
+    }
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        // 1. 橘红光沿四边走一圈后平滑淡停
+        if let Some(raw_t) = border_orbit_t {
+            let t = raw_t.clamp(0.0, 1.0);
+            let head = ease_in_out_cubic(t);
+            let fade = if t > 0.82 {
+                (1.0 - (t - 0.82) / 0.18).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let inset = 1.0_f32;
+            let rx = ox + inset;
+            let ry = oy + inset;
+            let rw = (w - inset * 2.0).max(2.0);
+            let rh = (h - inset * 2.0).max(2.0);
+            let tail_len = 0.22_f32;
+            let steps = 14usize;
+
+            for i in 0..steps {
+                let f0 = i as f32 / steps as f32;
+                let f1 = (i + 1) as f32 / steps as f32;
+                let s0 = head - tail_len * (1.0 - f0);
+                let s1 = head - tail_len * (1.0 - f1);
+                if s1 <= 0.0 {
+                    continue;
+                }
+                let s0 = s0.max(0.0);
+                let (x0, y0) = rect_perimeter_point(rx, ry, rw, rh, s0);
+                let (x1, y1) = rect_perimeter_point(rx, ry, rw, rh, s1);
+
+                // 若跨过拐角，补插入拐角点避免切角斜线
+                let mut builder = PathBuilder::stroke(px(2.0)).with_style(PathStyle::Stroke(
+                    StrokeOptions {
+                        line_width: 2.0,
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Default::default()
+                    },
+                ));
+                builder.move_to(point(px(x0), px(y0)));
+                // 检查中间是否跨越拐角
+                let sm = (s0 + s1) * 0.5;
+                let (xm, ym) = rect_perimeter_point(rx, ry, rw, rh, sm);
+                builder.line_to(point(px(xm), px(ym)));
+                builder.line_to(point(px(x1), px(y1)));
+                if let Ok(path) = builder.build() {
+                    let seg_alpha = (f1 * f1 * 0.92 * fade).clamp(0.0, 1.0);
+                    window.paint_path(path, hsla_from_rgb_alpha(OLED_ACCENT, seg_alpha));
+                }
+            }
+
+            // 头部亮斑
+            let (hx, hy) = rect_perimeter_point(rx, ry, rw, rh, head);
+            let head_r = 2.2_f32;
+            let head_bounds = Bounds::new(
+                point(px(hx - head_r), px(hy - head_r)),
+                size(px(head_r * 2.0), px(head_r * 2.0)),
+            );
+            window.paint_quad(quad(
+                head_bounds,
+                px(head_r),
+                hsla_from_rgb_alpha(0xFF8A4C, 0.95 * fade),
+                px(0.0),
+                gpui::transparent_black(),
+                Default::default(),
+            ));
+        }
+
+        // 2. 点击「开始录制」扩散一圈冲击环
+        if let Some(raw_r) = ripple_t {
+            let u = raw_r.clamp(0.0, 1.0);
+            if u > 0.0 && u < 1.0 {
+                let cx = ox + w * 0.36;
+                let cy = oy + h - 32.0;
+                let radius = 16.0 + ease_out_cubic(u) * 160.0;
+                let line_w = 2.6 * (1.0 - u) + 0.6;
+                let alpha = (1.0 - u) * 0.72;
+                if let Some(path) = build_circle_stroke_path(cx, cy, radius, line_w, 48) {
+                    window.paint_path(path, hsla_from_rgb_alpha(OLED_ACCENT, alpha));
+                }
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1242,5 +1811,102 @@ mod tests {
         // 时间轴活跃时请求帧，结束后停止
         assert!(should_request_fx_frame(true, false, false, true, false, false, false, false, false));
         assert!(!should_request_fx_frame(true, false, true, true, true, true, true, false, true));
+    }
+
+    #[test]
+    fn test_digit_roller_only_animates_changed_digits_and_respects_reduce_motion() {
+        let t0 = Instant::now();
+        let mut roller = DigitRoller::default();
+
+        // 首次初始化不触发滚动
+        roller.update("00", "00", "00", t0, false);
+        assert!(!roller.is_active(t0));
+        let snap0 = roller.snapshot(t0);
+        assert!(snap0.ss().iter().all(|s| s.roll_t.is_none()));
+
+        // 秒个位 0 -> 1：仅最后一位触发 180ms 滚动，其余 5 位静止
+        let t1 = t0 + Duration::from_secs(1);
+        roller.update("00", "00", "01", t1, false);
+        assert!(roller.is_active(t1));
+        let mid = t1 + Duration::from_millis(90);
+        let snap1 = roller.snapshot(mid);
+        assert!(snap1.hh().iter().all(|s| s.roll_t.is_none()));
+        assert!(snap1.mm().iter().all(|s| s.roll_t.is_none()));
+        assert!(snap1.ss()[0].roll_t.is_none());
+        assert_eq!(snap1.ss()[1].prev, '0');
+        assert_eq!(snap1.ss()[1].curr, '1');
+        assert!(snap1.ss()[1].roll_t.is_some_and(|v| v > 0.45 && v < 0.55));
+
+        // 180ms 后停止请求帧
+        let done = t1 + Duration::from_millis(DURATION_DIGIT_ROLL_MS + 1);
+        assert!(!roller.is_active(done));
+        roller.prune_expired(done);
+        assert!(roller.snapshot(done).ss()[1].roll_t.is_none());
+
+        // 减少动态效果：变化位立即到位，不触发滚动
+        let t2 = t1 + Duration::from_secs(1);
+        roller.update("00", "00", "02", t2, true);
+        assert!(!roller.is_active(t2));
+        assert_eq!(roller.snapshot(t2).ss()[1].curr, '2');
+        assert!(roller.snapshot(t2).ss()[1].roll_t.is_none());
+
+        // 百小时（3 位小时）同样安全兼容
+        roller.update("100", "00", "00", t2 + Duration::from_secs(1), false);
+        assert_eq!(roller.snapshot(t2 + Duration::from_secs(1)).hh().len(), 3);
+    }
+
+    #[test]
+    fn test_stagger_row_motion_respects_30ms_step_and_260ms_cap() {
+        // 5 行路由区：间隔 30ms，第 4 行在 120ms 启动、260ms 结束
+        let (op0, y0) = stagger_row_motion(Some(0.0), 0, 5, false);
+        assert_eq!(op0, 0.0);
+        assert!((y0 - 6.0).abs() < 1e-4);
+
+        let (op4_early, _) = stagger_row_motion(Some(100.0), 4, 5, false);
+        assert_eq!(op4_early, 0.0);
+
+        let (op4_end, y4_end) = stagger_row_motion(Some(260.0), 4, 5, false);
+        assert!((op4_end - 1.0).abs() < 1e-4);
+        assert!(y4_end.abs() < 1e-4);
+
+        // 12 行设备列表：自动压缩步长，末行在 260ms 仍完全结束
+        let (op_last, y_last) = stagger_row_motion(Some(260.0), 11, 12, false);
+        assert!((op_last - 1.0).abs() < 1e-4);
+        assert!(y_last.abs() < 1e-4);
+
+        // reduce_motion 下立即显示终态
+        assert_eq!(stagger_row_motion(Some(10.0), 2, 5, true), (1.0, 0.0));
+    }
+
+    #[test]
+    fn test_p1_timeline_events_and_reminder_perimeter_continuity() {
+        let t0 = Instant::now();
+        let mut tl = FxEventTimeline::default();
+
+        // M7 主题横扫（420ms）与 M8 路由展开（260ms）/ 箭头（180ms）
+        tl.trigger(FxEventKind::ThemeSweep, t0, false);
+        tl.trigger(FxEventKind::RoutingExpand, t0, false);
+        tl.trigger(FxEventKind::RoutingChevron, t0, false);
+        assert!(tl.is_any_active(t0 + Duration::from_millis(100)));
+        assert!(tl.elapsed_ms(FxEventKind::RoutingExpand, t0 + Duration::from_millis(130)).is_some());
+        assert!(tl.progress(FxEventKind::RoutingChevron, t0 + Duration::from_millis(190), DURATION_CHEVRON_MS).is_none());
+        assert!(tl.elapsed_ms(FxEventKind::RoutingExpand, t0 + Duration::from_millis(270)).is_none());
+        assert!(tl.progress(FxEventKind::ThemeSweep, t0 + Duration::from_millis(350), DURATION_THEME_MS).is_some());
+        assert!(!tl.is_any_active(t0 + Duration::from_millis(DURATION_THEME_MS + 1)));
+
+        // reduce_motion 下全部不激活
+        let mut tl_rm = FxEventTimeline::default();
+        tl_rm.trigger(FxEventKind::ThemeSweep, t0, true);
+        tl_rm.trigger(FxEventKind::RoutingExpand, t0, true);
+        tl_rm.trigger(FxEventKind::OutputPicker, t0, true);
+        assert!(!tl_rm.is_any_active(t0));
+
+        // M10 矩形边框周长采样连续闭合
+        let (x0, y0) = rect_perimeter_point(10.0, 20.0, 300.0, 100.0, 0.0);
+        let (x1, y1) = rect_perimeter_point(10.0, 20.0, 300.0, 100.0, 1.0);
+        assert!((x0 - 10.0).abs() < 1e-4 && (y0 - 20.0).abs() < 1e-4);
+        assert!((x1 - 10.0).abs() < 1e-4 && (y1 - 20.0).abs() < 1e-4);
+        let (xh, yh) = rect_perimeter_point(10.0, 20.0, 300.0, 100.0, 0.5);
+        assert!((xh - 310.0).abs() < 1e-4 && (yh - 120.0).abs() < 1e-4);
     }
 }

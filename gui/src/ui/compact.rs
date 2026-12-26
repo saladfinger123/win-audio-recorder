@@ -1,17 +1,23 @@
 use crate::platform::{format_hms_parts, set_window_under_cursor_topmost};
 use crate::state::RecorderStore;
 use crate::ui::components::tooltip_view;
+use crate::ui::display::render_rolling_timecode;
+use crate::ui::fx::{DigitRoller, paint_compact_bottom_ribbon};
 use crate::ui::icons::{ICON_ALERT, ICON_EXPAND, ICON_PIN, ICON_PIN_OFF, icon};
-use crate::ui::motion::{MeterBallistics, recording_pulse_animation};
-use crate::ui::tokens::{
-    OLED_ACCENT, OLED_HAIRLINE, OLED_SEG_AMBER, OLED_SEG_NOMINAL, OLED_SEG_OFF, OLED_TEXT_BRIGHT,
-    OLED_TEXT_COLON, OLED_TEXT_COLON_STANDBY, OLED_TEXT_MUTED, OLED_TEXT_STANDBY, Palette,
-    RADIUS_SM, TEXT_TIMECODE_COMPACT, font_mono,
+use crate::ui::motion::{
+    DURATION_COMPACT_FLASH_MS, FX_FRAME_INTERVAL_MS, MeterBallistics, recording_pulse_animation,
 };
+use crate::ui::tokens::{
+    OLED_ACCENT, OLED_HAIRLINE, OLED_SEG_AMBER, OLED_SEG_NOMINAL, OLED_SEG_OFF, OLED_SEG_SUCCESS,
+    OLED_TEXT_BRIGHT, OLED_TEXT_COLON, OLED_TEXT_COLON_STANDBY, OLED_TEXT_MUTED, OLED_TEXT_STANDBY,
+    Palette, RADIUS_SM, TEXT_TIMECODE_COMPACT, font_mono,
+};
+use crate::ui::{RecorderUiPhase, recorder_ui_phase};
 use gpui::{
     AnimationExt as _, Context, Entity, FontWeight, Render, Role, Subscription, Task, Window,
-    WindowControlArea, div, prelude::*, px, rgb, rgba,
+    WindowControlArea, canvas, div, prelude::*, px, rgb, rgba,
 };
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -27,7 +33,14 @@ pub struct CompactRecorderView {
     on_expand_main: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     sys_meter: MeterBallistics,
     mic_meter: MeterBallistics,
+    digit_roller: DigitRoller,
+    last_phase: RecorderUiPhase,
+    last_save_seq: u64,
+    bottom_flash: Option<(u32, Instant)>,
+    window_visible: Rc<Cell<bool>>,
     last_meter_tick: Option<Instant>,
+    last_render_at: Option<Instant>,
+    _fx_task: Option<Task<()>>,
     _bounds_sub: Subscription,
     _save_pos_task: Option<Task<()>>,
     _store_sub: Subscription,
@@ -40,7 +53,60 @@ impl CompactRecorderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let store_sub = cx.observe(&store, |_, _, cx| {
+        let (initial_phase, initial_save_seq, initial_elapsed) = {
+            let s = store.read(cx);
+            (
+                recorder_ui_phase(s.is_recording(), s.has_pending()),
+                s.save_seq,
+                s.current_elapsed_secs(),
+            )
+        };
+        let mut digit_roller = DigitRoller::default();
+        let (hh, mm, ss) = format_hms_parts(initial_elapsed);
+        digit_roller.update(&hh, &mm, &ss, Instant::now(), true);
+
+        let window_visible = Rc::new(Cell::new(window.visibility().is_visible()));
+        let vis_for_obs = Rc::clone(&window_visible);
+        let entity_weak = cx.entity().downgrade();
+        window
+            .observe_window_visibility(move |visibility, _window, cx| {
+                let is_vis = visibility.is_visible();
+                let was_vis = vis_for_obs.replace(is_vis);
+                if is_vis && !was_vis {
+                    let _ = entity_weak.update(cx, |_, cx| cx.notify());
+                }
+            })
+            .detach();
+
+        let store_sub = cx.observe(&store, |this, store, cx| {
+            let now = Instant::now();
+            let reduce_motion = cx.reduce_motion();
+            let (next_phase, cur_save_seq) = {
+                let s = store.read(cx);
+                (
+                    recorder_ui_phase(s.is_recording(), s.has_pending()),
+                    s.save_seq,
+                )
+            };
+            let prev_phase = this.last_phase;
+            this.last_phase = next_phase;
+
+            // M9 状态切换底边颜色闪过：开始橘红 / 停录琥珀 / 保存绿
+            if !reduce_motion {
+                if next_phase == RecorderUiPhase::Recording
+                    && prev_phase != RecorderUiPhase::Recording
+                {
+                    this.bottom_flash = Some((OLED_ACCENT, now));
+                } else if prev_phase == RecorderUiPhase::Recording
+                    && next_phase == RecorderUiPhase::PendingSave
+                {
+                    this.bottom_flash = Some((OLED_SEG_AMBER, now));
+                }
+                if cur_save_seq != this.last_save_seq {
+                    this.bottom_flash = Some((OLED_SEG_SUCCESS, now));
+                }
+            }
+            this.last_save_seq = cur_save_seq;
             cx.notify();
         });
         let bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
@@ -67,16 +133,79 @@ impl CompactRecorderView {
             on_expand_main,
             sys_meter: MeterBallistics::default(),
             mic_meter: MeterBallistics::default(),
+            digit_roller,
+            last_phase: initial_phase,
+            last_save_seq: initial_save_seq,
+            bottom_flash: None,
+            window_visible,
             last_meter_tick: None,
+            last_render_at: None,
+            _fx_task: None,
             _bounds_sub: bounds_sub,
             _save_pos_task: None,
             _store_sub: store_sub,
         }
     }
+
+    fn ensure_fx_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self._fx_task.is_some() {
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let delay = this
+                    .read_with(cx, |view, _| {
+                        let target = Duration::from_millis(FX_FRAME_INTERVAL_MS);
+                        view.last_render_at
+                            .map(|at| target.saturating_sub(at.elapsed()).max(Duration::from_millis(2)))
+                            .unwrap_or(target)
+                    })
+                    .unwrap_or(Duration::from_millis(FX_FRAME_INTERVAL_MS));
+
+                cx.background_executor().timer(delay).await;
+
+                let keep_going = this
+                    .update_in(cx, |view, window, cx| {
+                        let visible = window.visibility().is_visible();
+                        view.window_visible.set(visible);
+                        if !visible {
+                            view._fx_task = None;
+                            return false;
+                        }
+                        let now = Instant::now();
+                        let reduce_motion = cx.reduce_motion();
+                        let is_rec = view.store.read(cx).is_recording();
+
+                        let flash_active = view.bottom_flash.is_some_and(|(_, started)| {
+                            now.saturating_duration_since(started)
+                                < Duration::from_millis(DURATION_COMPACT_FLASH_MS)
+                        });
+                        if !flash_active {
+                            view.bottom_flash = None;
+                        }
+                        view.digit_roller.prune_expired(now);
+                        let digits_active = view.digit_roller.is_active(now);
+
+                        let still_needed = !reduce_motion
+                            && (is_rec || flash_active || digits_active);
+                        cx.notify();
+                        if !still_needed {
+                            view._fx_task = None;
+                        }
+                        still_needed
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+        self._fx_task = Some(task);
+    }
 }
 
 impl Render for CompactRecorderView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (
             theme,
             is_recording,
@@ -144,12 +273,15 @@ impl Render for CompactRecorderView {
             )
         };
 
+        let reduce_motion = cx.reduce_motion();
         let now = Instant::now();
         let dt = self
             .last_meter_tick
             .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
-            .unwrap_or(0.033);
+            .unwrap_or(0.033)
+            .clamp(0.0, 0.1);
         self.last_meter_tick = Some(now);
+        self.last_render_at = Some(now);
         if is_recording {
             self.sys_meter.update(sys_lvl, dt);
             if mic_active {
@@ -162,8 +294,37 @@ impl Render for CompactRecorderView {
             self.mic_meter.reset();
         }
 
-        let p = Palette::for_theme(theme);
         let (hh, mm, ss) = format_hms_parts(elapsed);
+        self.digit_roller.update(&hh, &mm, &ss, now, reduce_motion);
+        let timecode_snap = self.digit_roller.snapshot(now);
+
+        let flash_state = self.bottom_flash.and_then(|(color_hex, started)| {
+            let secs = now.saturating_duration_since(started).as_secs_f32();
+            let dur = DURATION_COMPACT_FLASH_MS as f32 / 1000.0;
+            if secs < dur {
+                Some((color_hex, (secs / dur).clamp(0.0, 1.0)))
+            } else {
+                None
+            }
+        });
+        if flash_state.is_none() {
+            self.bottom_flash = None;
+        }
+
+        let visible_now = window.visibility().is_visible();
+        self.window_visible.set(visible_now);
+        let need_fx = visible_now
+            && !reduce_motion
+            && (is_recording || flash_state.is_some() || self.digit_roller.is_active(now));
+        if need_fx {
+            self.ensure_fx_task(window, cx);
+        }
+
+        let ribbon_level = self
+            .sys_meter
+            .display
+            .max(if mic_active { self.mic_meter.display } else { 0.0 });
+        let p = Palette::for_theme(theme);
         let on_expand = Rc::clone(&self.on_expand_main);
         let on_expand_after_stop = Rc::clone(&self.on_expand_main);
         let on_expand_from_alert = Rc::clone(&self.on_expand_main);
@@ -194,6 +355,7 @@ impl Render for CompactRecorderView {
 
         div()
             .id("compact-recorder-root")
+            .relative()
             .size_full()
             .px_3()
             .py_2()
@@ -251,59 +413,22 @@ impl Render for CompactRecorderView {
                                             }),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_baseline()
-                                    .font(font_mono(FontWeight::MEDIUM))
-                                    .text_size(px(TEXT_TIMECODE_COMPACT))
-                                    .line_height(px(23.0))
-                                    .child(
-                                        div()
-                                            .text_color(if is_recording {
-                                                rgb(OLED_TEXT_BRIGHT)
-                                            } else {
-                                                rgb(OLED_TEXT_STANDBY)
-                                            })
-                                            .child(hh),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(if is_recording {
-                                                rgb(OLED_TEXT_COLON)
-                                            } else {
-                                                rgb(OLED_TEXT_COLON_STANDBY)
-                                            })
-                                            .child(":"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(if is_recording {
-                                                rgb(OLED_TEXT_BRIGHT)
-                                            } else {
-                                                rgb(OLED_TEXT_STANDBY)
-                                            })
-                                            .child(mm),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(if is_recording {
-                                                rgb(OLED_TEXT_COLON)
-                                            } else {
-                                                rgb(OLED_TEXT_COLON_STANDBY)
-                                            })
-                                            .child(":"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(if is_recording {
-                                                rgb(OLED_TEXT_BRIGHT)
-                                            } else {
-                                                rgb(OLED_TEXT_STANDBY)
-                                            })
-                                            .child(ss),
-                                    ),
-                            ),
+                            .child(render_rolling_timecode(
+                                timecode_snap,
+                                TEXT_TIMECODE_COMPACT,
+                                23.0,
+                                if is_recording {
+                                    OLED_TEXT_BRIGHT
+                                } else {
+                                    OLED_TEXT_STANDBY
+                                },
+                                if is_recording {
+                                    OLED_TEXT_COLON
+                                } else {
+                                    OLED_TEXT_COLON_STANDBY
+                                },
+                                0.0,
+                            )),
                     )
                     .child(
                         div()
@@ -493,6 +618,27 @@ impl Render for CompactRecorderView {
                                     .child(icon(ICON_EXPAND, 13.0, OLED_TEXT_STANDBY)),
                             ),
                     ),
+            )
+            // M9 底边 2px 声控光带 + 开始/停录/保存状态颜色闪过（非交互效果层）
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        paint_compact_bottom_ribbon(
+                            bounds,
+                            is_recording,
+                            ribbon_level,
+                            flash_state,
+                            reduce_motion,
+                            window,
+                        );
+                    },
+                )
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(px(2.0)),
             )
     }
 }

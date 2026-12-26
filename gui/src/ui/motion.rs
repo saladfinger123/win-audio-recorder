@@ -8,7 +8,7 @@ use std::time::Duration;
 
 pub(crate) const DURATION_STATE_MS: u64 = 150;
 pub(crate) const DURATION_PANEL_MS: u64 = 200;
-pub(crate) const DURATION_THEME_MS: u64 = 200;
+pub(crate) const DURATION_THEME_MS: u64 = 420;
 pub(crate) const DURATION_TOAST_IN_MS: u64 = 190;
 pub(crate) const DURATION_SAVED_FEEDBACK_MS: u64 = 680;
 pub(crate) const DURATION_REC_PULSE_MS: u64 = 1400;
@@ -22,6 +22,16 @@ pub(crate) const DURATION_FREEZE_MS: u64 = 520;
 pub(crate) const DURATION_HALO_RETRACT_MS: u64 = 240;
 pub(crate) const DURATION_SAVE_CONVERGE_MS: u64 = 620;
 pub(crate) const DURATION_DISCARD_FADE_MS: u64 = 260;
+
+// P1 动效时长与物理常量（M6–M10）
+pub(crate) const DURATION_DIGIT_ROLL_MS: u64 = 180;
+pub(crate) const DURATION_CHEVRON_MS: u64 = 180;
+pub(crate) const DURATION_ROUTING_STAGGER_MS: u64 = 30;
+pub(crate) const DURATION_ROUTING_TOTAL_MAX_MS: u64 = 260;
+pub(crate) const DURATION_COMPACT_FLASH_MS: u64 = 380;
+pub(crate) const DURATION_REMINDER_SLIDE_MS: u64 = 260;
+pub(crate) const DURATION_REMINDER_BORDER_MS: u64 = 680;
+pub(crate) const DURATION_REMINDER_RIPPLE_MS: u64 = 460;
 
 /// 装饰动画帧周期（17ms ≈ 58.8fps，高刷屏上也严格不超过 60fps）。
 pub(crate) const FX_FRAME_INTERVAL_MS: u64 = 17;
@@ -158,11 +168,16 @@ impl MeterBallistics {
 // 波形基于时间的轻微插值器（保留真实瞬态 + 停录冻结 + 保存后平滑归位）
 // ============================================================================
 
+#[allow(dead_code)]
 const WAVE_ATTACK_TAU_SECS: f32 = 0.018;
+#[allow(dead_code)]
 const WAVE_RELEASE_TAU_SECS: f32 = 0.075;
+#[allow(dead_code)]
 const WAVE_IDLE_DECAY_TAU_SECS: f32 = 0.11;
+#[allow(dead_code)]
 const WAVE_SETTLE_EPSILON: f32 = 0.004;
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct WaveformSmoother {
     display: Vec<f32>,
@@ -176,6 +191,7 @@ impl Default for WaveformSmoother {
     }
 }
 
+#[allow(dead_code)]
 impl WaveformSmoother {
     pub(crate) fn values(&self) -> &[f32] {
         &self.display

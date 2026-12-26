@@ -2,15 +2,20 @@ use crate::audio::OutputFormat;
 use crate::meeting::MeetingEvent;
 use crate::state::{RecorderStore, UpdateState};
 use crate::ui::components::{format_code, tooltip_view};
+use crate::ui::fx::paint_reminder_overlay;
 use crate::ui::icons::{ICON_CHECK, ICON_CLOSE, ICON_DOWNLOAD, icon};
-use crate::ui::motion::{DURATION_TOAST_IN_MS, enter_animation, recording_pulse_animation};
+use crate::ui::motion::{
+    DURATION_REMINDER_BORDER_MS, DURATION_REMINDER_RIPPLE_MS, DURATION_REMINDER_SLIDE_MS,
+    DURATION_TOAST_IN_MS, FX_FRAME_INTERVAL_MS, ease_out_cubic, enter_animation,
+    recording_pulse_animation,
+};
 use crate::ui::tokens::{
     Palette, RADIUS_SM, TEXT_BODY, TEXT_CAPTION, TEXT_HEADING, TEXT_LABEL, font_mono, font_ui,
 };
 use crate::updater::ReleaseInfo;
 use gpui::{
-    AnimationExt as _, Context, Entity, FontWeight, Render, Subscription, Task, Window, div,
-    prelude::*, px, rgb, rgba,
+    AnimationExt as _, Context, Entity, FontWeight, Render, Subscription, Task, Window, canvas,
+    div, prelude::*, px, rgb, rgba,
 };
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -42,6 +47,8 @@ pub struct ReminderCardView {
     hovered: bool,
     remaining: Duration,
     total: Duration,
+    entered_at: Instant,
+    ripple_started_at: Option<Instant>,
     last_tick: Instant,
     _store_sub: Subscription,
     _timer_task: Option<Task<()>>,
@@ -57,8 +64,14 @@ impl ReminderCardView {
         let store_sub = cx.observe(&store, |_, _, cx| {
             cx.notify();
         });
+        let reduce_motion_init = cx.reduce_motion();
+        let initial_tick_ms = if reduce_motion_init {
+            PROMPT_TICK_MS
+        } else {
+            FX_FRAME_INTERVAL_MS
+        };
         let timer_task = cx.spawn_in(window, async move |this, cx| {
-            let mut next_tick_ms = PROMPT_TICK_MS;
+            let mut next_tick_ms = initial_tick_ms;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(next_tick_ms))
@@ -76,7 +89,20 @@ impl ReminderCardView {
                     let elapsed = now.saturating_duration_since(view.last_tick);
                     view.last_tick = now;
 
+                    let reduce_motion = cx.reduce_motion();
+                    let m10_active = !reduce_motion
+                        && (now.saturating_duration_since(view.entered_at)
+                            < Duration::from_millis(DURATION_REMINDER_BORDER_MS + 30)
+                            || view.ripple_started_at.is_some_and(|at| {
+                                now.saturating_duration_since(at)
+                                    < Duration::from_millis(DURATION_REMINDER_RIPPLE_MS + 30)
+                            }));
+
                     if view.phase == CardPhase::Prompt && view.hovered {
+                        if m10_active {
+                            cx.notify();
+                            return Some(FX_FRAME_INTERVAL_MS);
+                        }
                         return Some(PROMPT_TICK_MS);
                     }
                     if view.remaining <= elapsed {
@@ -86,10 +112,14 @@ impl ReminderCardView {
                     }
                     view.remaining -= elapsed;
                     cx.notify();
-                    Some(match view.phase {
-                        CardPhase::Prompt => PROMPT_TICK_MS,
-                        CardPhase::StartedFeedback | CardPhase::Error(_) => FAST_TICK_MS,
-                    })
+                    if m10_active {
+                        Some(FX_FRAME_INTERVAL_MS)
+                    } else {
+                        Some(match view.phase {
+                            CardPhase::Prompt => PROMPT_TICK_MS,
+                            CardPhase::StartedFeedback | CardPhase::Error(_) => FAST_TICK_MS,
+                        })
+                    }
                 });
                 match step {
                     Ok(Some(ms)) => next_tick_ms = ms,
@@ -98,6 +128,7 @@ impl ReminderCardView {
             }
         });
 
+        let now = Instant::now();
         Self {
             store,
             meeting,
@@ -105,7 +136,9 @@ impl ReminderCardView {
             hovered: false,
             remaining: AUTO_DISMISS_DURATION,
             total: AUTO_DISMISS_DURATION,
-            last_tick: Instant::now(),
+            entered_at: now,
+            ripple_started_at: None,
+            last_tick: now,
             _store_sub: store_sub,
             _timer_task: Some(timer_task),
         }
@@ -121,13 +154,17 @@ impl ReminderCardView {
         let started = self
             .store
             .update(cx, |store, cx| store.start_recording_with_tag(Some(tag), cx));
-        self.last_tick = Instant::now();
+        let now = Instant::now();
+        self.last_tick = now;
         if started {
             // 短暂展示「已开始录制」反馈后自动收起，进入后台静默录制（托盘图标已切为红点录制态）
             self.phase = CardPhase::StartedFeedback;
             self.hovered = false;
             self.remaining = STARTED_FEEDBACK_DURATION;
             self.total = STARTED_FEEDBACK_DURATION;
+            if !cx.reduce_motion() {
+                self.ripple_started_at = Some(now);
+            }
         } else {
             let err = self
                 .store
@@ -163,67 +200,120 @@ impl Render for ReminderCardView {
         };
         let countdown_paused = self.phase == CardPhase::Prompt && self.hovered;
 
+        let reduce_motion = cx.reduce_motion();
+        let now = Instant::now();
+        let enter_elapsed = now.saturating_duration_since(self.entered_at).as_secs_f32();
+        let (slide_x, enter_opacity) = if reduce_motion {
+            (0.0_f32, 1.0_f32)
+        } else {
+            let slide_t = (enter_elapsed / (DURATION_REMINDER_SLIDE_MS as f32 / 1000.0)).clamp(0.0, 1.0);
+            let eased = ease_out_cubic(slide_t);
+            ((1.0 - eased) * 24.0, eased)
+        };
+        let border_orbit_t = if reduce_motion {
+            None
+        } else {
+            let dur = DURATION_REMINDER_BORDER_MS as f32 / 1000.0;
+            if enter_elapsed < dur {
+                Some((enter_elapsed / dur).clamp(0.0, 1.0))
+            } else {
+                None
+            }
+        };
+        let ripple_t = if reduce_motion {
+            None
+        } else {
+            self.ripple_started_at.and_then(|at| {
+                let s = now.saturating_duration_since(at).as_secs_f32();
+                let dur = DURATION_REMINDER_RIPPLE_MS as f32 / 1000.0;
+                if s < dur {
+                    Some((s / dur).clamp(0.0, 1.0))
+                } else {
+                    None
+                }
+            })
+        };
+
         // 末尾 180ms 自然淡出（减少动态效果模式下直接保持不透明直至关闭）
-        let fade_out_opacity = if !cx.reduce_motion() && self.remaining < Duration::from_millis(180)
-        {
+        let fade_out_opacity = if !reduce_motion && self.remaining < Duration::from_millis(180) {
             (self.remaining.as_secs_f32() / 0.18).clamp(0.0, 1.0)
         } else {
             1.0
         };
 
         div()
-            .id("meeting-reminder-card")
             .size_full()
+            .overflow_hidden()
             .bg(rgb(p.chassis_bg))
-            .text_color(rgb(p.text_primary))
-            .font(font_ui(FontWeight::NORMAL))
-            .border_1()
-            .border_color(if self.phase == CardPhase::StartedFeedback {
-                rgba(p.accent_border)
-            } else {
-                rgb(p.grid_line).into()
-            })
-            .opacity(fade_out_opacity)
-            .flex()
-            .flex_col()
-            .justify_between()
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                this.hovered = *hovered;
-                this.last_tick = Instant::now();
-                cx.notify();
-            }))
-            .with_animation(
-                "reminder-card-enter",
-                enter_animation(DURATION_TOAST_IN_MS),
-                |el, t| el.opacity(t).pt(px((1.0 - t) * 6.0)),
-            )
             .child(
                 div()
-                    .flex_1()
-                    .px_4()
-                    .pt_3()
-                    .pb_3()
+                    .id("meeting-reminder-card")
+                    .relative()
+                    .size_full()
+                    .left(px(slide_x))
+                    .bg(rgb(p.chassis_bg))
+                    .text_color(rgb(p.text_primary))
+                    .font(font_ui(FontWeight::NORMAL))
+                    .border_1()
+                    .border_color(if self.phase == CardPhase::StartedFeedback {
+                        rgba(p.accent_border)
+                    } else {
+                        rgb(p.grid_line).into()
+                    })
+                    .opacity(enter_opacity * fade_out_opacity)
                     .flex()
                     .flex_col()
                     .justify_between()
-                    .child(self.render_top_group(p, format, mic_active, cx))
-                    .child(self.render_actions(p, cx)),
-            )
-            // 底部 2.5px 自动收起倒计时进度条（悬停暂停时弱化提示）
-            .child(
-                div()
-                    .w_full()
-                    .h(px(2.5))
-                    .bg(rgb(p.panel_bg))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.hovered = *hovered;
+                        this.last_tick = Instant::now();
+                        cx.notify();
+                    }))
                     .child(
                         div()
-                            .h_full()
-                            .w(gpui::relative(progress_ratio))
-                            .bg(if countdown_paused {
-                                rgb(p.text_muted)
-                            } else {
-                                rgb(p.accent)
-                            }),
+                            .flex_1()
+                            .px_4()
+                            .pt_3()
+                            .pb_3()
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .child(self.render_top_group(p, format, mic_active, cx))
+                            .child(self.render_actions(p, cx)),
+                    )
+                    // 底部 2.5px 自动收起倒计时进度条（悬停暂停时弱化提示）
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(2.5))
+                            .bg(rgb(p.panel_bg))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(progress_ratio))
+                                    .bg(if countdown_paused {
+                                        rgb(p.text_muted)
+                                    } else {
+                                        rgb(p.accent)
+                                    }),
+                            ),
+                    )
+                    // M10 非交互效果叠加画布：橘红边框走光一圈后停住 + 点击开始录制冲击环
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                paint_reminder_overlay(
+                                    bounds,
+                                    border_orbit_t,
+                                    ripple_t,
+                                    reduce_motion,
+                                    window,
+                                );
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
                     ),
             )
     }
