@@ -22,9 +22,9 @@ use components::{
 };
 use display::{MicChannelState, render_oled_viewport};
 use fx::{
-    DeckHaloRenderState, DigitRoller, FxEventKind, FxEventTimeline, OledWaveformRenderState,
-    SparkSystem, WaveformFxState, fx_frame_covers_notify, fx_frame_due, paint_animated_checkmark, paint_deck_halo, paint_theme_sweep,
-    should_request_fx_frame, stagger_row_motion,
+    DigitRoller, FxEventKind, FxEventTimeline, OledWaveformRenderState, SparkSystem,
+    WaveformFxState, fx_frame_covers_notify, fx_frame_due, paint_animated_checkmark,
+    paint_theme_sweep, should_request_fx_frame, stagger_row_motion,
 };
 use icons::{
     ICON_ALERT, ICON_BELL, ICON_BELL_OFF, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CLOSE, ICON_COMPACT,
@@ -33,11 +33,10 @@ use icons::{
 };
 use motion::{
     DURATION_BOOT_MS, DURATION_CHEVRON_MS, DURATION_DISCARD_FADE_MS, DURATION_FREEZE_MS,
-    DURATION_HALO_RETRACT_MS, DURATION_IGNITION_RING_DELAY_MS, DURATION_IGNITION_RING_MS,
     DURATION_IGNITION_WAVE_MS, DURATION_PANEL_MS, DURATION_SAVE_CONVERGE_MS,
-    DURATION_SAVED_FEEDBACK_MS, DURATION_THEME_MS, MeterBallistics,
-    ease_in_out_cubic, ease_out_back, ease_out_cubic, enter_animation, recording_pulse_animation,
-    spring_morph, spring_tactile,
+    DURATION_SAVED_FEEDBACK_MS, DURATION_THEME_MS, MeterBallistics, ease_in_out_cubic,
+    ease_out_back, ease_out_cubic, enter_animation, recording_pulse_animation, spring_morph,
+    spring_tactile,
 };
 use tokens::{
     OLED_SEG_AMBER, Palette, RADIUS_MD, RADIUS_SM, TEXT_ACTION, TEXT_BODY, TEXT_CAPTION,
@@ -635,21 +634,9 @@ impl Render for RecorderView {
         let ignition_wave_t =
             self.fx_timeline
                 .progress(FxEventKind::Ignition, now, DURATION_IGNITION_WAVE_MS);
-        let ring1_t =
-            self.fx_timeline
-                .progress(FxEventKind::Ignition, now, DURATION_IGNITION_RING_MS);
-        let ring2_t = self.fx_timeline.progress_delayed(
-            FxEventKind::Ignition,
-            now,
-            DURATION_IGNITION_RING_DELAY_MS,
-            DURATION_IGNITION_RING_MS,
-        );
         let freeze_t = self
             .fx_timeline
             .progress(FxEventKind::Freeze, now, DURATION_FREEZE_MS);
-        let halo_retract_t =
-            self.fx_timeline
-                .progress(FxEventKind::Freeze, now, DURATION_HALO_RETRACT_MS);
         let save_t = self
             .fx_timeline
             .progress(FxEventKind::Save, now, DURATION_SAVE_CONVERGE_MS);
@@ -674,7 +661,6 @@ impl Render for RecorderView {
 
         let sys_meter = self.sys_meter;
         let mic_meter = self.mic_meter;
-        let combined_level = sys_meter.display.max(if mic_active { mic_meter.display } else { 0.0 });
         let waveform_render_state = OledWaveformRenderState {
             bars: *self.waveform_fx.bars(),
             ghost: *self.waveform_fx.ghost(),
@@ -687,16 +673,6 @@ impl Render for RecorderView {
             freeze_t,
             save_t,
             discard_t,
-        };
-        let deck_halo_state = DeckHaloRenderState {
-            bars: *self.waveform_fx.bars(),
-            level: combined_level,
-            is_recording,
-            reduce_motion,
-            ring1_t,
-            ring2_t,
-            ignition_t: ignition_wave_t,
-            retract_t: halo_retract_t,
         };
         let sparks_snapshot = self.sparks.sparks().to_vec();
         let oled_wave_origin = Rc::clone(&self.oled_wave_origin);
@@ -858,7 +834,7 @@ impl Render for RecorderView {
                                 oled_wave_origin,
                                 esc_remaining,
                             ))
-                            // 3. 固定高度主操作台：底层非交互光环画布 + 录音键 ↔ 原位待保存确认区无缝切换
+                            // 3. 固定高度主操作台：录音键 ↔ 原位待保存确认区无缝切换
                             .child(self.render_primary_deck(
                                 p,
                                 is_recording,
@@ -866,7 +842,6 @@ impl Render for RecorderView {
                                 discard_pending_armed,
                                 has_saved,
                                 saved_recently,
-                                deck_halo_state,
                                 cx,
                             ))
                             // 4. 重要告警与错误条（常驻可见，永不隐藏在折叠面板内）
@@ -2249,7 +2224,7 @@ impl RecorderView {
             )
     }
 
-    /// 统一主操作台（保持约 86px 恒定高度，底层承载非交互 M2/M3/M5 光环画布，不盖住按钮或文字）。
+    /// 统一主操作台（保持约 86px 恒定高度，录音键 ↔ 原位待保存确认区无缝切换）。
     #[allow(clippy::too_many_arguments)]
     fn render_primary_deck(
         &self,
@@ -2259,23 +2234,11 @@ impl RecorderView {
         discard_armed: bool,
         has_saved: bool,
         saved_recently: bool,
-        halo_state: DeckHaloRenderState,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let halo_layer = canvas(
-            |_, _, _| {},
-            move |bounds, _, window, _| {
-                paint_deck_halo(bounds, halo_state, window);
-            },
-        )
-        .absolute()
-        .inset_0();
-
         if let Some(res) = pending {
             return div()
-                .relative()
                 .min_h(px(86.0))
-                .child(halo_layer)
                 .child(self.render_pending_save_in_place(p, res, discard_armed, cx))
                 .into_any_element();
         }
@@ -2299,14 +2262,12 @@ impl RecorderView {
         let pressed = self.record_pressed;
 
         div()
-            .relative()
             .min_h(px(86.0))
             .py_1()
             .flex()
             .items_center()
             .justify_between()
             .gap_2()
-            .child(halo_layer)
             // 左侧快捷键提示
             .child(
                 div()

@@ -15,11 +15,8 @@ pub(crate) const DURATION_REC_PULSE_MS: u64 = 1400;
 
 // P0 动效时长与物理常量（M1–M5）
 pub(crate) const DURATION_BOOT_MS: u64 = 900;
-pub(crate) const DURATION_IGNITION_RING_MS: u64 = 520;
-pub(crate) const DURATION_IGNITION_RING_DELAY_MS: u64 = 110;
 pub(crate) const DURATION_IGNITION_WAVE_MS: u64 = 420;
 pub(crate) const DURATION_FREEZE_MS: u64 = 520;
-pub(crate) const DURATION_HALO_RETRACT_MS: u64 = 240;
 pub(crate) const DURATION_SAVE_CONVERGE_MS: u64 = 620;
 pub(crate) const DURATION_DISCARD_FADE_MS: u64 = 260;
 

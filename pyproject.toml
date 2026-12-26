@@ -1,6 +1,6 @@
 [project]
 name = "win-audio-recorder"
-version = "1.4.1"
+version = "1.5.0"
 description = "Windows x64 & ARM64 WASAPI loopback + microphone meeting audio recorder"
 readme = "README.md"
 license = { text = "MIT" }

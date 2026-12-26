@@ -1,12 +1,10 @@
 use crate::audio::WAVEFORM_BARS;
 use crate::ui::motion::{
     AFTERGLOW_DECAY_PER_SEC, DURATION_BOOT_MS, DURATION_CHEVRON_MS, DURATION_DIGIT_ROLL_MS,
-    DURATION_DISCARD_FADE_MS, DURATION_FREEZE_MS, DURATION_HALO_RETRACT_MS,
-    DURATION_IGNITION_RING_DELAY_MS, DURATION_IGNITION_RING_MS, DURATION_ROUTING_STAGGER_MS,
-    DURATION_ROUTING_TOTAL_MAX_MS, DURATION_SAVE_CONVERGE_MS, DURATION_THEME_MS,
-    FX_MIN_FRAME_GAP_MICROS,
-    WAVEFORM_BAR_INTERVAL_SECS, WAVEFORM_FRAMES_PER_BAR, ease_in_out_cubic, ease_in_quad,
-    ease_out_cubic,
+    DURATION_DISCARD_FADE_MS, DURATION_FREEZE_MS, DURATION_IGNITION_WAVE_MS,
+    DURATION_ROUTING_STAGGER_MS, DURATION_ROUTING_TOTAL_MAX_MS, DURATION_SAVE_CONVERGE_MS,
+    DURATION_THEME_MS, FX_MIN_FRAME_GAP_MICROS, WAVEFORM_BAR_INTERVAL_SECS,
+    WAVEFORM_FRAMES_PER_BAR, ease_in_out_cubic, ease_in_quad, ease_out_cubic,
 };
 use crate::ui::tokens::{
     OLED_ACCENT, OLED_GRID_SUBTLE, OLED_HAIRLINE, OLED_SEG_AMBER, OLED_SEG_SUCCESS,
@@ -17,7 +15,7 @@ use gpui::{
     PathStyle, Pixels, StrokeOptions, Window, linear_color_stop, linear_gradient, point, px, quad,
     rgb, rgba, size,
 };
-use std::f32::consts::{FRAC_PI_2, TAU};
+use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 
 /// 距上次绘制是否已满最小帧间隔（由垂直同步回调调用）。
@@ -191,8 +189,8 @@ impl FxEventTimeline {
     fn total_duration_ms(kind: FxEventKind) -> u64 {
         match kind {
             FxEventKind::Boot => DURATION_BOOT_MS,
-            FxEventKind::Ignition => DURATION_IGNITION_RING_DELAY_MS + DURATION_IGNITION_RING_MS,
-            FxEventKind::Freeze => DURATION_FREEZE_MS.max(DURATION_HALO_RETRACT_MS),
+            FxEventKind::Ignition => DURATION_IGNITION_WAVE_MS,
+            FxEventKind::Freeze => DURATION_FREEZE_MS,
             FxEventKind::Save => DURATION_SAVE_CONVERGE_MS,
             FxEventKind::Discard => DURATION_DISCARD_FADE_MS,
             FxEventKind::ThemeSweep => DURATION_THEME_MS,
@@ -215,28 +213,6 @@ impl FxEventTimeline {
         let dur = duration_ms as f32 / 1000.0;
         if elapsed < dur {
             Some((elapsed / dur).clamp(0.0, 1.0))
-        } else {
-            None
-        }
-    }
-
-    /// 带延迟的子轨道进度（用于 M2 第二圈冲击环）。
-    pub(crate) fn progress_delayed(
-        &self,
-        kind: FxEventKind,
-        now: Instant,
-        delay_ms: u64,
-        duration_ms: u64,
-    ) -> Option<f32> {
-        let start = self.slot(kind)?;
-        if duration_ms == 0 {
-            return None;
-        }
-        let elapsed = now.saturating_duration_since(start).as_secs_f32();
-        let delay = delay_ms as f32 / 1000.0;
-        let dur = duration_ms as f32 / 1000.0;
-        if elapsed >= delay && elapsed < delay + dur {
-            Some(((elapsed - delay) / dur).clamp(0.0, 1.0))
         } else {
             None
         }
@@ -1259,130 +1235,10 @@ pub(crate) fn paint_oled_fx_overlay(
 }
 
 // ============================================================================
-// 5. 主操作台画布：M2 双圈冲击环 + M3 声控 48 刻度光环与柔光 + M5 光环收回
+// 5. 通用画布原语（圆形描边路径与保存回执渐进描绘对勾）
 // ============================================================================
 
-#[derive(Clone, Copy)]
-pub(crate) struct DeckHaloRenderState {
-    pub bars: [f32; WAVEFORM_BARS],
-    pub level: f32,
-    pub is_recording: bool,
-    pub reduce_motion: bool,
-    pub ring1_t: Option<f32>,
-    pub ring2_t: Option<f32>,
-    pub ignition_t: Option<f32>,
-    pub retract_t: Option<f32>,
-}
-
-/// 绘制录音键外围光环与冲击波（位于按键与待保存区底层，不占布局高度，不盖住按钮或文字）。
-pub(crate) fn paint_deck_halo(
-    bounds: Bounds<Pixels>,
-    state: DeckHaloRenderState,
-    window: &mut Window,
-) {
-    if state.reduce_motion {
-        return;
-    }
-    let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
-    let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
-
-    // 1. M3 声控光环 & M5 光环收回系数
-    let on = if state.is_recording {
-        match state.ignition_t {
-            Some(ig) => ease_out_cubic((ig / 0.35).clamp(0.0, 1.0)),
-            None => 1.0,
-        }
-    } else if let Some(rt) = state.retract_t {
-        (1.0 - ease_out_cubic(rt)).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-
-    if on > 0.01 {
-        let lvl = state.level.clamp(0.0, 1.0);
-
-        // 1a. 外层橘红柔光（使用 BoxShadow blur + spread 模拟径向柔光；安静时极轻几乎静止）
-        let glow_r = 32.0_f32;
-        let glow_alpha = ((0.08 + 0.34 * lvl) * on).clamp(0.0, 0.52);
-        let blur = 10.0 + lvl * 22.0 * on;
-        let spread = 1.0 + lvl * 12.0 * on;
-        let glow_bounds = Bounds::new(
-            point(px(cx - glow_r), px(cy - glow_r)),
-            size(px(glow_r * 2.0), px(glow_r * 2.0)),
-        );
-        let shadow = [BoxShadow {
-            color: hsla_from_rgb_alpha(OLED_ACCENT, glow_alpha),
-            offset: point(px(0.0), px(0.0)),
-            blur_radius: px(blur),
-            spread_radius: px(spread),
-            inset: false,
-        }];
-        window.paint_drop_shadows(glow_bounds, Corners::all(px(glow_r)), &shadow);
-
-        // 1b. 48 根放射刻度（按 4 档透明度合批绘制，最多 4 次 Path tessellation，大幅降低 CPU 开销）
-        let mut buckets: [Option<PathBuilder>; 4] = [None, None, None, None];
-        let bucket_alphas = [0.28_f32, 0.48_f32, 0.72_f32, 0.94_f32];
-        let r_inner = 41.0_f32;
-
-        for i in 0..48usize {
-            let angle = (i as f32 / 48.0) * TAU - FRAC_PI_2;
-            let bar_idx = WAVEFORM_BARS - 1 - (i as isize - 24).unsigned_abs() % 24;
-            let v = state.bars[bar_idx].clamp(0.0, 1.0) * on;
-            let tick_len = 1.0 + v * 11.0; // 1–12px
-            let r_outer = r_inner + tick_len;
-
-            let cos_a = angle.cos();
-            let sin_a = angle.sin();
-            let p0 = point(px(cx + cos_a * r_inner), px(cy + sin_a * r_inner));
-            let p1 = point(px(cx + cos_a * r_outer), px(cy + sin_a * r_outer));
-
-            let bucket_idx = if v < 0.15 {
-                0
-            } else if v < 0.40 {
-                1
-            } else if v < 0.70 {
-                2
-            } else {
-                3
-            };
-            let builder = buckets[bucket_idx].get_or_insert_with(|| {
-                PathBuilder::stroke(px(1.6)).with_style(PathStyle::Stroke(StrokeOptions {
-                    line_width: 1.6,
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    ..Default::default()
-                }))
-            });
-            builder.move_to(p0);
-            builder.line_to(p1);
-        }
-
-        for (idx, builder) in buckets.into_iter().enumerate() {
-            if let Some(b) = builder
-                && let Ok(path) = b.build()
-            {
-                let a = (bucket_alphas[idx] * on).clamp(0.0, 1.0);
-                window.paint_path(path, hsla_from_rgb_alpha(OLED_ACCENT, a));
-            }
-        }
-    }
-
-    // 2. M2 两圈冲击环（间隔 110ms，半径 34 -> 78px，淡出）
-    for ring_t in [state.ring1_t, state.ring2_t].into_iter().flatten() {
-        let u = ring_t.clamp(0.0, 1.0);
-        if u <= 0.0 || u >= 1.0 {
-            continue;
-        }
-        let radius = 34.0 + ease_out_cubic(u) * 44.0;
-        let line_w = 2.5 * (1.0 - u) + 0.5;
-        let alpha = (1.0 - u) * 0.70;
-        if let Some(path) = build_circle_stroke_path(cx, cy, radius, line_w, 48) {
-            window.paint_path(path, hsla_from_rgb_alpha(OLED_ACCENT, alpha));
-        }
-    }
-}
-
-/// 构造闭合圆形描边路径（用于 M2 / M10 冲击环）。
+/// 构造闭合圆形描边路径（用于 M10 提醒卡片冲击环）。
 pub(crate) fn build_circle_stroke_path(
     cx: f32,
     cy: f32,
@@ -1742,13 +1598,11 @@ mod tests {
         assert!(tl.progress(FxEventKind::Boot, t0 + Duration::from_millis(450), DURATION_BOOT_MS).is_some());
         assert!(!tl.is_any_active(t0 + Duration::from_millis(DURATION_BOOT_MS + 1)));
 
-        // Ignition 含双环（0ms 与 +110ms 延迟，单环 520ms -> 总长 630ms）
+        // Ignition 点火波形（420ms）
         tl.trigger(FxEventKind::Ignition, t0, false);
-        assert!(tl.progress(FxEventKind::Ignition, t0 + Duration::from_millis(50), DURATION_IGNITION_RING_MS).is_some());
-        assert!(tl.progress_delayed(FxEventKind::Ignition, t0 + Duration::from_millis(50), DURATION_IGNITION_RING_DELAY_MS, DURATION_IGNITION_RING_MS).is_none());
-        assert!(tl.progress_delayed(FxEventKind::Ignition, t0 + Duration::from_millis(200), DURATION_IGNITION_RING_DELAY_MS, DURATION_IGNITION_RING_MS).is_some());
-        assert!(tl.is_any_active(t0 + Duration::from_millis(600)));
-        assert!(!tl.is_any_active(t0 + Duration::from_millis(640)));
+        assert!(tl.progress(FxEventKind::Ignition, t0 + Duration::from_millis(50), DURATION_IGNITION_WAVE_MS).is_some());
+        assert!(tl.is_any_active(t0 + Duration::from_millis(400)));
+        assert!(!tl.is_any_active(t0 + Duration::from_millis(DURATION_IGNITION_WAVE_MS + 1)));
 
         // Save 结束后 prune_expired 报告 save_ended=true 且不再活跃
         tl.trigger(FxEventKind::Save, t0, false);

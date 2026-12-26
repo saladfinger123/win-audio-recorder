@@ -4,12 +4,12 @@
 [![下载 GUI 版 Windows x64](https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD_GUI_%E7%89%88-Windows_x64-FF4D00?style=for-the-badge)](https://github.com/saladfinger123/win-audio-recorder/releases/latest/download/win-audio-recorder-gui-win-x64.exe)
 [![下载 GUI 版 Windows ARM64](https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD_GUI_%E7%89%88-Windows_ARM64-18181B?style=for-the-badge)](https://github.com/saladfinger123/win-audio-recorder/releases/latest/download/win-audio-recorder-gui-win-arm64.exe)
 
-基于 Rust 与 [GPUI](https://crates.io/crates/gpui) 实现的原生 Windows（x64 / ARM64）桌面图形界面（独立置于 `gui/` 目录，与根目录 Python CLI 共存，当前版本 `v1.4.1`）。
+基于 Rust 与 [GPUI](https://crates.io/crates/gpui) 实现的原生 Windows（x64 / ARM64）桌面图形界面（独立置于 `gui/` 目录，与根目录 Python CLI 共存，当前版本 `v1.5.0`）。
 
 ## 功能特性
 
 - **工业硬件风双主题与无障碍键盘导航**：默认 **Field 拉丝铝亮色机身**，顶栏支持一键切换 **Obsidian 炭黑暗色机身**（全量关键文本与橘红/琥珀状态色均通过 WCAG AA ≥ 4.5:1 对比度测试），内置 24 枚纯内存线性 SVG 图标与嵌入式 Win32 双态多分辨率应用图标；主窗口所有交互控件均支持 `Tab` / `Shift+Tab` 顺序聚焦、可视焦点环与 UIA 辅助标签，`Enter` / `Space` 仅触发当前聚焦控件，不会误触发全局录/存快捷键。
-- **凹陷式 OLED 遥测视窗、信号驱动动效与迷你控制条**：等宽数字（`tnum`）`HH:MM:SS` 单数字滚动时间码、实时文件大小、基于真实音频帧亚像素连续滚屏的 48 柱渐变余辉声波（含峰值残影与强瞬态写入头火花）、双路 24 段式 LED 电平表，以及覆盖开机自检、点火双环、录音键 48 刻度声控光环、停录琥珀扫描线、保存汇聚与回执对勾描绘、420ms 主题旋转横扫、路由/设备列表错峰入场与会议卡片边框走光的成套动效（严格遵守 Windows「减少动态效果」设置、最高 60fps 限帧且待机/隐藏零动画帧）；支持一键切换可拖动置顶迷你控制条（带底边 2px 声控光带与状态色闪过），自动记忆跨屏位置并在恢复时钳制到可见显示器，发生麦克风断开或写入异常时显示琥珀色告警指示并可一键展开主窗口。
+- **凹陷式 OLED 遥测视窗、信号驱动动效与迷你控制条**：等宽数字（`tnum`）`HH:MM:SS` 单数字滚动时间码、实时文件大小、基于真实音频帧亚像素连续滚屏的 48 柱渐变余辉声波（含峰值残影与强瞬态写入头火花）、双路 24 段式 LED 电平表，以及覆盖开机自检、点火波形扩散、停录琥珀扫描线、保存汇聚与回执对勾描绘、420ms 主题旋转横扫、路由/设备列表错峰入场与会议卡片边框走光的成套动效（严格遵守 Windows「减少动态效果」设置、最高 60fps 限帧且待机/隐藏零动画帧）；支持一键切换可拖动置顶迷你控制条（带底边 2px 声控光带与状态色闪过），自动记忆跨屏位置并在恢复时钳制到可见显示器，发生麦克风断开或写入异常时显示琥珀色告警指示并可一键展开主窗口。
 - **录音高可靠防护与崩溃恢复**：
   - **崩溃与退出恢复**：录音期间流式写入 `%TEMP%\win-audio-recorder\pending_*`（并保留原始时间戳与会议标签）；异常强杀后下次启动自动发现未保存录音，在主窗口顶部提示数量与总大小（`--minimized` 时不抢焦点并通过托盘提示呈现），WAV 文件保存前自动修复 RIFF/data 头长度。
   - **防误删与安全退出**：≥ 30 秒录音点击「不保存」需 3 秒内二次点击确认；待保存态点击窗口关闭（`X`）在有托盘时收起托盘、无托盘时保持窗口打开；通过托盘「退出程序」或系统关机/注销退出时，录音中自动停止并保存到当前保存目录（失败则保留暂存文件），待保存态不删除也不静默自动保存，留待下次启动恢复。
