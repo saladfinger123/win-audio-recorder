@@ -262,7 +262,7 @@ fn open_or_focus_main_window(
                 open_compact_recorder_window(&store_for_compact, &coord_for_compact, cx);
                 win.remove_window();
             });
-        let view = cx.new(|cx| RecorderView::new(store_clone.clone(), on_enter_compact, cx));
+        let view = cx.new(|cx| RecorderView::new(store_clone.clone(), on_enter_compact, window, cx));
         let focus_handle = view.read(cx).focus_handle.clone();
         focus_handle.focus(window, cx);
 
@@ -787,8 +787,10 @@ fn main() -> Result<()> {
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
             let single_instance = Rc::new(RefCell::new(Some(single_instance_guard)));
-            // 同步 Windows 系统「减少动态效果」辅助功能偏好
-            cx.set_reduce_motion(is_system_reduce_motion_enabled());
+            // 同步 Windows 系统「减少动态效果」辅助功能偏好（支持测试用 WAR_REDUCE_MOTION=1 覆盖）
+            let force_reduce_motion = std::env::var_os("WAR_REDUCE_MOTION")
+                .is_some_and(|v| v == "1");
+            cx.set_reduce_motion(is_system_reduce_motion_enabled() || force_reduce_motion);
 
             let store = cx.new(RecorderStore::new);
             let coord = Rc::new(RefCell::new(WindowCoordinator::default()));

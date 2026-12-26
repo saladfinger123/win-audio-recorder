@@ -1,6 +1,7 @@
 pub(crate) mod compact;
 pub(crate) mod components;
 pub(crate) mod display;
+pub(crate) mod fx;
 pub(crate) mod icons;
 pub(crate) mod motion;
 pub(crate) mod tokens;
@@ -19,6 +20,10 @@ use components::{
     render_error_strip, render_warning_strip, tooltip_view,
 };
 use display::{MicChannelState, render_oled_viewport};
+use fx::{
+    DeckHaloRenderState, FxEventKind, FxEventTimeline, OledWaveformRenderState, SparkSystem,
+    WaveformFxState, paint_animated_checkmark, paint_deck_halo, should_request_fx_frame,
+};
 use icons::{
     ICON_ALERT, ICON_BELL, ICON_BELL_OFF, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP,
     ICON_CLOSE, ICON_COMPACT, ICON_COPY, ICON_DOWNLOAD, ICON_EXTERNAL, ICON_FOLDER, ICON_MIC,
@@ -26,9 +31,11 @@ use icons::{
     ICON_TRAY, icon,
 };
 use motion::{
-    DURATION_PANEL_MS, DURATION_SAVED_FEEDBACK_MS, DURATION_STATE_MS, DURATION_THEME_MS,
-    MeterBallistics, WaveformSmoother, ease_in_out_cubic, enter_animation,
-    recording_pulse_animation, spring_morph, spring_tactile,
+    DURATION_BOOT_MS, DURATION_DISCARD_FADE_MS, DURATION_FREEZE_MS, DURATION_HALO_RETRACT_MS,
+    DURATION_IGNITION_RING_DELAY_MS, DURATION_IGNITION_RING_MS, DURATION_IGNITION_WAVE_MS,
+    DURATION_PANEL_MS, DURATION_SAVE_CONVERGE_MS, DURATION_SAVED_FEEDBACK_MS, DURATION_STATE_MS,
+    DURATION_THEME_MS, FX_FRAME_INTERVAL_MS, MeterBallistics, ease_in_out_cubic, ease_out_back,
+    ease_out_cubic, enter_animation, recording_pulse_animation, spring_morph, spring_tactile,
 };
 use tokens::{
     OLED_SEG_AMBER, Palette, RADIUS_MD, RADIUS_SM, TEXT_ACTION, TEXT_BODY, TEXT_CAPTION,
@@ -42,13 +49,40 @@ pub use icons::EmbeddedAssets;
 use gpui::{
     AnimationExt as _, Bounds, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
     PathPromptOptions, Pixels, Render, Role, SharedString, SpringAnimation, Subscription, Task,
-    Window, div, prelude::*, px, rgb, rgba, size,
+    Window, canvas, div, prelude::*, px, rgb, rgba, size,
 };
 use std::cell::Cell;
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+
+fn fx_stats_log_path() -> Option<&'static PathBuf> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        std::env::var_os("WAR_FX_STATS_PATH")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })
+    .as_ref()
+}
+
+fn log_fx_stats(render_count: u64, phase: RecorderUiPhase, fx_active: bool) {
+    let Some(path) = fx_stats_log_path() else {
+        return;
+    };
+    static START: OnceLock<Instant> = OnceLock::new();
+    let ms = START.get_or_init(Instant::now).elapsed().as_millis();
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{ms},{render_count},{phase:?},{fx_active}");
+    }
+}
 
 pub const DEFAULT_WINDOW_WIDTH: f32 = 464.0;
 pub const INITIAL_WINDOW_HEIGHT: f32 = 472.0;
@@ -122,15 +156,24 @@ pub struct RecorderView {
     show_input_picker: bool,
     record_pressed: bool,
     last_phase: RecorderUiPhase,
+    last_fx_phase: RecorderUiPhase,
+    last_save_seq: u64,
+    last_discard_seq: u64,
     last_control_mask: u32,
     last_theme: ThemeMode,
     theme_transition: Option<(ThemeMode, Instant)>,
     sys_meter: MeterBallistics,
     mic_meter: MeterBallistics,
-    waveform: WaveformSmoother,
+    waveform_fx: WaveformFxState,
+    fx_timeline: FxEventTimeline,
+    sparks: SparkSystem,
+    oled_wave_origin: Rc<Cell<(f32, f32)>>,
+    window_visible: Rc<Cell<bool>>,
     last_visual_tick: Option<Instant>,
+    last_render_at: Option<Instant>,
+    render_count: u64,
     last_auto_height: Rc<Cell<Option<f32>>>,
-    _settle_task: Option<Task<()>>,
+    _fx_task: Option<Task<()>>,
     _store_sub: Subscription,
 }
 
@@ -138,33 +181,68 @@ impl RecorderView {
     pub fn new(
         store: Entity<RecorderStore>,
         on_enter_compact: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (initial_theme, initial_frozen, initial_phase) = {
+        let (
+            initial_theme,
+            initial_frozen,
+            initial_phase,
+            initial_save_seq,
+            initial_discard_seq,
+            should_play_boot,
+        ) = {
             let s = store.read(cx);
+            let phase = recorder_ui_phase(s.is_recording(), s.has_pending());
             (
                 s.theme,
                 s.frozen_waveform.clone(),
-                recorder_ui_phase(s.is_recording(), s.has_pending()),
+                phase,
+                s.save_seq,
+                s.discard_seq,
+                !s.boot_fx_played,
             )
         };
-        let mut waveform = WaveformSmoother::default();
-        if !initial_frozen.is_empty() {
-            waveform.freeze(&initial_frozen);
+        if should_play_boot {
+            store.update(cx, |s, _| s.boot_fx_played = true);
         }
 
+        let mut waveform_fx = WaveformFxState::default();
+        if !initial_frozen.is_empty() {
+            waveform_fx.freeze(&initial_frozen);
+        }
+
+        let mut fx_timeline = FxEventTimeline::default();
+        // M1 开机：进程内主窗口首次显示且处于待机态时仅播放一次（录音中途打开直接进入 M3/M4）
+        if should_play_boot && initial_phase == RecorderUiPhase::Idle {
+            fx_timeline.trigger(FxEventKind::Boot, Instant::now(), cx.reduce_motion());
+        }
+
+        let window_visible = Rc::new(Cell::new(window.visibility().is_visible()));
+        let vis_for_obs = Rc::clone(&window_visible);
+        let entity_weak = cx.entity().downgrade();
+        window
+            .observe_window_visibility(move |visibility, _window, cx| {
+                let is_vis = visibility.is_visible();
+                let was_vis = vis_for_obs.replace(is_vis);
+                if is_vis && !was_vis {
+                    let _ = entity_weak.update(cx, |_, cx| cx.notify());
+                }
+            })
+            .detach();
+
         let store_sub = cx.observe(&store, |this, store, cx| {
-            let (is_rec, has_pending, cur_theme, frozen_wf, saved_recent) = {
+            let now = Instant::now();
+            let reduce_motion = cx.reduce_motion();
+            let (is_rec, has_pending, cur_theme, frozen_wf, cur_save_seq, cur_discard_seq) = {
                 let s = store.read(cx);
-                let recent = s
-                    .last_saved_at
-                    .is_some_and(|at| at.elapsed() < Duration::from_millis(DURATION_SAVED_FEEDBACK_MS + 100));
                 (
                     s.is_recording(),
                     s.has_pending(),
                     s.theme,
                     s.frozen_waveform.clone(),
-                    recent,
+                    s.save_seq,
+                    s.discard_seq,
                 )
             };
 
@@ -172,29 +250,61 @@ impl RecorderView {
                 this.show_output_picker = false;
                 this.show_input_picker = false;
             }
-            if has_pending && !frozen_wf.is_empty() {
-                this.waveform.freeze(&frozen_wf);
+
+            let next_phase = recorder_ui_phase(is_rec, has_pending);
+            let prev_phase = this.last_fx_phase;
+            this.last_fx_phase = next_phase;
+
+            // 状态驱动动效触发（统一覆盖主界面、快捷键、托盘、迷你条、会议卡片与异常停止）
+            if next_phase == RecorderUiPhase::Recording && prev_phase != RecorderUiPhase::Recording {
+                this.waveform_fx.reset_for_new_recording();
+                this.sparks.clear();
+                this.fx_timeline.trigger(FxEventKind::Ignition, now, reduce_motion);
+            } else if prev_phase == RecorderUiPhase::Recording
+                && next_phase == RecorderUiPhase::PendingSave
+            {
+                if !frozen_wf.is_empty() {
+                    this.waveform_fx.freeze(&frozen_wf);
+                }
+                this.fx_timeline.trigger(FxEventKind::Freeze, now, reduce_motion);
+            } else if prev_phase == RecorderUiPhase::Recording
+                && next_phase == RecorderUiPhase::Idle
+            {
+                // 异常空文件停录：不播放成功庆祝，直接清理
+                this.waveform_fx.clear_idle();
+                this.sparks.clear();
+                this.fx_timeline.clear_all();
+            } else if has_pending && !frozen_wf.is_empty() {
+                this.waveform_fx.freeze(&frozen_wf);
             }
 
-            // 主题切换触发 200ms 平滑色彩过渡（系统减少动态效果开启时瞬间完成）
+            if cur_save_seq != this.last_save_seq {
+                this.last_save_seq = cur_save_seq;
+                if reduce_motion {
+                    this.waveform_fx.clear_idle();
+                    this.fx_timeline.clear_all();
+                } else {
+                    // 保留当前波形快照供 620ms 绿色汇聚动画使用
+                    this.fx_timeline.trigger(FxEventKind::Save, now, false);
+                }
+            } else if cur_discard_seq != this.last_discard_seq {
+                this.last_discard_seq = cur_discard_seq;
+                if reduce_motion {
+                    this.waveform_fx.clear_idle();
+                    this.fx_timeline.clear_all();
+                } else {
+                    this.fx_timeline.trigger(FxEventKind::Discard, now, false);
+                }
+            }
+
+            // 主题切换触发色彩平滑过渡（系统减少动态效果开启时瞬间完成）
             if cur_theme != this.last_theme {
-                if !cx.reduce_motion() {
-                    this.theme_transition = Some((this.last_theme, Instant::now()));
+                if !reduce_motion {
+                    this.theme_transition = Some((this.last_theme, now));
                 } else {
                     this.theme_transition = None;
                 }
                 this.last_theme = cur_theme;
-                this.ensure_settle_task(cx);
-            }
-
-            // 停录/保存完成后若有未归位的电平或波形，启动自动收敛任务，收敛后即停止
-            if !is_rec
-                && (!this.sys_meter.is_settled()
-                    || !this.mic_meter.is_settled()
-                    || (!has_pending && !this.waveform.is_settled())
-                    || saved_recent)
-            {
-                this.ensure_settle_task(cx);
             }
 
             cx.notify();
@@ -209,37 +319,63 @@ impl RecorderView {
             show_input_picker: false,
             record_pressed: false,
             last_phase: initial_phase,
+            last_fx_phase: initial_phase,
+            last_save_seq: initial_save_seq,
+            last_discard_seq: initial_discard_seq,
             last_control_mask: 0,
             last_theme: initial_theme,
             theme_transition: None,
             sys_meter: MeterBallistics::default(),
             mic_meter: MeterBallistics::default(),
-            waveform,
+            waveform_fx,
+            fx_timeline,
+            sparks: SparkSystem::default(),
+            oled_wave_origin: Rc::new(Cell::new((380.0, 132.0))),
+            window_visible,
             last_visual_tick: None,
+            last_render_at: None,
+            render_count: 0,
             last_auto_height: Rc::new(Cell::new(None)),
-            _settle_task: None,
+            _fx_task: None,
             _store_sub: store_sub,
         }
     }
 
-    /// 轻量收敛任务：驱动主题过渡、停录电平回落、保存后波形回归待机；全部收敛后立即退出，待机零耗电。
-    fn ensure_settle_task(&mut self, cx: &mut Context<Self>) {
-        if self._settle_task.is_some() {
+    /// 统一帧率受限（<=60fps）动效与收敛调度器：
+    /// 驱动开机/点火/录音声控/封存/保存/主题过渡；全部收敛或窗口隐藏后立即退出，待机零动画帧。
+    fn ensure_fx_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self._fx_task.is_some() {
             return;
         }
-        let task = cx.spawn(async move |this, cx| {
+        let task = cx.spawn_in(window, async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
+                let delay = this
+                    .read_with(cx, |view, _| {
+                        let target = Duration::from_millis(FX_FRAME_INTERVAL_MS);
+                        view.last_render_at
+                            .map(|at| target.saturating_sub(at.elapsed()).max(Duration::from_millis(2)))
+                            .unwrap_or(target)
+                    })
+                    .unwrap_or(Duration::from_millis(FX_FRAME_INTERVAL_MS));
+
+                cx.background_executor().timer(delay).await;
+
                 let keep_going = this
-                    .update(cx, |view, cx| {
-                        let (is_rec, has_pending, saved_animating) = {
+                    .update_in(cx, |view, window, cx| {
+                        let visible = window.visibility().is_visible();
+                        view.window_visible.set(visible);
+                        if !visible {
+                            view._fx_task = None;
+                            return false;
+                        }
+                        let now = Instant::now();
+                        let reduce_motion = cx.reduce_motion();
+                        let (is_rec, saved_animating) = {
                             let s = view.store.read(cx);
                             let anim = s.last_saved_at.is_some_and(|at| {
-                                at.elapsed() < Duration::from_millis(DURATION_SAVED_FEEDBACK_MS + 80)
+                                at.elapsed() < Duration::from_millis(DURATION_SAVED_FEEDBACK_MS + 60)
                             });
-                            (s.is_recording(), s.has_pending(), anim)
+                            (s.is_recording(), anim)
                         };
 
                         let theme_active = view.theme_transition.is_some_and(|(_, started)| {
@@ -249,16 +385,28 @@ impl RecorderView {
                             view.theme_transition = None;
                         }
 
-                        let meters_active =
-                            !is_rec && (!view.sys_meter.is_settled() || !view.mic_meter.is_settled());
-                        let wave_decay_active =
-                            !is_rec && !has_pending && !view.waveform.is_settled();
+                        let (save_ended, discard_ended) = view.fx_timeline.prune_expired(now);
+                        if (save_ended || discard_ended) && !is_rec && !view.store.read(cx).has_pending() {
+                            view.waveform_fx.clear_idle();
+                        }
+
+                        let meters_settling = !is_rec
+                            && (!view.sys_meter.is_settled() || !view.mic_meter.is_settled());
+                        let still_needed = should_request_fx_frame(
+                            visible,
+                            is_rec,
+                            reduce_motion,
+                            view.fx_timeline.is_any_active(now),
+                            view.sparks.is_active(),
+                            theme_active,
+                            meters_settling,
+                            saved_animating,
+                            false,
+                        );
 
                         cx.notify();
-                        let still_needed =
-                            theme_active || meters_active || wave_decay_active || saved_animating;
                         if !still_needed {
-                            view._settle_task = None;
+                            view._fx_task = None;
                         }
                         still_needed
                     })
@@ -268,7 +416,7 @@ impl RecorderView {
                 }
             }
         });
-        self._settle_task = Some(task);
+        self._fx_task = Some(task);
     }
 
     fn resolved_palette(&mut self, theme: ThemeMode, reduce_motion: bool) -> Palette {
@@ -376,6 +524,7 @@ impl Render for RecorderView {
             copied_to_clipboard,
             elapsed_secs,
             live_bytes,
+            frames_written,
             sys_level,
             mic_level,
             live_waveform,
@@ -408,19 +557,20 @@ impl Render for RecorderView {
             } else {
                 None
             };
-            let (live_bytes, sys_lvl, mic_lvl, wf, warns) =
+            let (live_bytes, frames_written, sys_lvl, mic_lvl, wf, warns) =
                 if let Some(active) = store.active.as_ref() {
                     (
                         active.metrics.bytes_written.load(Ordering::Relaxed),
+                        active.metrics.frames_written.load(Ordering::Relaxed),
                         active.metrics.sys_level(),
                         active.metrics.mic_level(),
                         Some(active.metrics.waveform_snapshot()),
                         active.metrics.warnings_snapshot(),
                     )
                 } else if let Some(pending) = store.pending_save.as_ref() {
-                    (pending.file_size_bytes, 0.0, 0.0, None, Vec::new())
+                    (pending.file_size_bytes, 0, 0.0, 0.0, None, Vec::new())
                 } else {
-                    (0, 0.0, 0.0, None, Vec::new())
+                    (0, 0, 0.0, 0.0, None, Vec::new())
                 };
             let saved_recent = store.last_saved_at.is_some_and(|at| {
                 at.elapsed() < Duration::from_millis(DURATION_SAVED_FEEDBACK_MS)
@@ -439,6 +589,7 @@ impl Render for RecorderView {
                 store.copied_to_clipboard,
                 store.current_elapsed_secs(),
                 live_bytes,
+                frames_written,
                 sys_lvl,
                 mic_lvl,
                 wf,
@@ -478,13 +629,21 @@ impl Render for RecorderView {
         let mic_active = mic_state == MicChannelState::Active;
         let last_auto_height = Rc::clone(&self.last_auto_height);
 
-        // 基于真实 dt 推进电平弹道与波形插值（停录后电平自然回落、波形冻结；保存后波形平滑回基线）
+        // 基于真实 dt 推进电平弹道、亚像素波形、残影与火花粒子
         let now = Instant::now();
         let dt = self
             .last_visual_tick
             .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
-            .unwrap_or(0.033);
+            .unwrap_or(0.017)
+            .clamp(0.0, 0.1);
         self.last_visual_tick = Some(now);
+        self.last_render_at = Some(now);
+        self.render_count = self.render_count.wrapping_add(1);
+
+        let (save_ended, discard_ended) = self.fx_timeline.prune_expired(now);
+        if (save_ended || discard_ended) && !is_recording && !has_pending {
+            self.waveform_fx.clear_idle();
+        }
 
         if is_recording {
             self.sys_meter.update(sys_level, dt);
@@ -494,28 +653,115 @@ impl Render for RecorderView {
                 self.mic_meter.update(0.0, dt);
             }
             if let Some(wf) = live_waveform.as_deref() {
-                self.waveform.update_live(wf, dt, reduce_motion);
+                let (arrived, latest_peak, prev_smoothed) =
+                    self.waveform_fx
+                        .sync_recording(wf, frames_written, dt, reduce_motion);
+                if arrived && !reduce_motion {
+                    let (ox, oy) = self.oled_wave_origin.get();
+                    self.sparks
+                        .try_spawn_transient(latest_peak, prev_smoothed, ox, oy, false);
+                }
             }
+            self.sparks.step(dt);
         } else {
             if reduce_motion {
                 self.sys_meter.reset();
                 self.mic_meter.reset();
+                self.sparks.clear();
             } else {
                 self.sys_meter.update(0.0, dt);
                 self.mic_meter.update(0.0, dt);
+                self.sparks.step(dt);
             }
-            if has_pending {
-                if !frozen_waveform.is_empty() {
-                    self.waveform.freeze(&frozen_waveform);
-                }
-            } else {
-                self.waveform.decay_to_idle(dt, reduce_motion);
+            if has_pending && !frozen_waveform.is_empty() {
+                self.waveform_fx.freeze(&frozen_waveform);
+            } else if !has_pending
+                && self.fx_timeline.progress(FxEventKind::Save, now, DURATION_SAVE_CONVERGE_MS).is_none()
+                && self.fx_timeline.progress(FxEventKind::Discard, now, DURATION_DISCARD_FADE_MS).is_none()
+            {
+                self.waveform_fx.clear_idle();
             }
         }
 
+        let boot_t = self.fx_timeline.progress(FxEventKind::Boot, now, DURATION_BOOT_MS);
+        let ignition_wave_t =
+            self.fx_timeline
+                .progress(FxEventKind::Ignition, now, DURATION_IGNITION_WAVE_MS);
+        let ring1_t =
+            self.fx_timeline
+                .progress(FxEventKind::Ignition, now, DURATION_IGNITION_RING_MS);
+        let ring2_t = self.fx_timeline.progress_delayed(
+            FxEventKind::Ignition,
+            now,
+            DURATION_IGNITION_RING_DELAY_MS,
+            DURATION_IGNITION_RING_MS,
+        );
+        let freeze_t = self
+            .fx_timeline
+            .progress(FxEventKind::Freeze, now, DURATION_FREEZE_MS);
+        let halo_retract_t =
+            self.fx_timeline
+                .progress(FxEventKind::Freeze, now, DURATION_HALO_RETRACT_MS);
+        let save_t = self
+            .fx_timeline
+            .progress(FxEventKind::Save, now, DURATION_SAVE_CONVERGE_MS);
+        let discard_t =
+            self.fx_timeline
+                .progress(FxEventKind::Discard, now, DURATION_DISCARD_FADE_MS);
+
         let sys_meter = self.sys_meter;
         let mic_meter = self.mic_meter;
-        let display_waveform = self.waveform.values().to_vec();
+        let combined_level = sys_meter.display.max(if mic_active { mic_meter.display } else { 0.0 });
+        let waveform_render_state = OledWaveformRenderState {
+            bars: *self.waveform_fx.bars(),
+            ghost: *self.waveform_fx.ghost(),
+            scroll_phase: self.waveform_fx.scroll_phase(),
+            is_recording,
+            is_frozen: has_pending,
+            reduce_motion,
+            boot_t,
+            ignition_t: ignition_wave_t,
+            freeze_t,
+            save_t,
+            discard_t,
+        };
+        let deck_halo_state = DeckHaloRenderState {
+            bars: *self.waveform_fx.bars(),
+            level: combined_level,
+            is_recording,
+            reduce_motion,
+            ring1_t,
+            ring2_t,
+            ignition_t: ignition_wave_t,
+            retract_t: halo_retract_t,
+        };
+        let sparks_snapshot = self.sparks.sparks().to_vec();
+        let oled_wave_origin = Rc::clone(&self.oled_wave_origin);
+
+        // 检查是否需要继续调度帧（严格保证待机/待保存/已保存/隐藏时零帧请求）
+        let visible_now = window.visibility().is_visible();
+        self.window_visible.set(visible_now);
+        let meters_settling =
+            !is_recording && (!self.sys_meter.is_settled() || !self.mic_meter.is_settled());
+        let need_fx_loop = should_request_fx_frame(
+            visible_now,
+            is_recording,
+            reduce_motion,
+            self.fx_timeline.is_any_active(now),
+            self.sparks.is_active(),
+            self.theme_transition.is_some(),
+            meters_settling,
+            saved_recently,
+            false,
+        );
+        if need_fx_loop {
+            self.ensure_fx_task(window, cx);
+        }
+        log_fx_stats(
+            self.render_count,
+            recorder_ui_phase(is_recording, has_pending),
+            need_fx_loop,
+        );
 
         // 合并当前阶段告警（设备缺失警告永不隐藏在折叠区里）
         let mut visible_warnings = active_warnings;
@@ -634,7 +880,7 @@ impl Render for RecorderView {
                                     cx,
                                 ))
                             })
-                            // 2. 凹陷式 OLED 实时遥测视窗（含零高度抖动双按 Esc 覆盖确认条）
+                            // 2. 凹陷式 OLED 实时遥测视窗（含零高度抖动双按 Esc 覆盖确认条与 M1/M2/M4/M5 画布）
                             .child(render_oled_viewport(
                                 p,
                                 is_recording,
@@ -646,10 +892,12 @@ impl Render for RecorderView {
                                 live_bytes,
                                 sys_meter,
                                 mic_meter,
-                                &display_waveform,
+                                waveform_render_state,
+                                sparks_snapshot,
+                                oled_wave_origin,
                                 esc_remaining,
                             ))
-                            // 3. 固定高度主操作台：录音键 ↔ 原位待保存确认区无缝切换，避免页面高度跳动
+                            // 3. 固定高度主操作台：底层非交互光环画布 + 录音键 ↔ 原位待保存确认区无缝切换
                             .child(self.render_primary_deck(
                                 p,
                                 is_recording,
@@ -657,6 +905,7 @@ impl Render for RecorderView {
                                 discard_pending_armed,
                                 has_saved,
                                 saved_recently,
+                                deck_halo_state,
                                 cx,
                             ))
                             // 4. 重要告警与错误条（常驻可见，永不隐藏在折叠面板内）
@@ -669,13 +918,15 @@ impl Render for RecorderView {
                             .when_some(error_message, |el, msg| {
                                 el.child(render_error_strip(p, msg))
                             })
-                            // 5. 保存成功紧凑回执（保留打开目录与复制路径，且不阻碍再次开始录音）
+                            // 5. 保存成功紧凑回执（保留打开目录与复制路径，含 M5 弹入与渐进描绘对勾）
                             .when_some(last_result.as_ref(), |el, res| {
                                 el.child(self.render_saved_receipt(
                                     p,
                                     res,
                                     copied_to_clipboard,
                                     saved_recently,
+                                    save_t,
+                                    reduce_motion,
                                     cx,
                                 ))
                             })
@@ -1962,7 +2213,7 @@ impl RecorderView {
             )
     }
 
-    /// 统一主操作台（保持约 86px 恒定高度，避免待机/录音/待保存切换时窗口剧烈跳动）。
+    /// 统一主操作台（保持约 86px 恒定高度，底层承载非交互 M2/M3/M5 光环画布，不盖住按钮或文字）。
     #[allow(clippy::too_many_arguments)]
     fn render_primary_deck(
         &self,
@@ -1972,11 +2223,24 @@ impl RecorderView {
         discard_armed: bool,
         has_saved: bool,
         saved_recently: bool,
+        halo_state: DeckHaloRenderState,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let halo_layer = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                paint_deck_halo(bounds, halo_state, window);
+            },
+        )
+        .absolute()
+        .inset_0();
+
         if let Some(res) = pending {
-            return self
-                .render_pending_save_in_place(p, res, discard_armed, cx)
+            return div()
+                .relative()
+                .min_h(px(86.0))
+                .child(halo_layer)
+                .child(self.render_pending_save_in_place(p, res, discard_armed, cx))
                 .into_any_element();
         }
 
@@ -1999,12 +2263,14 @@ impl RecorderView {
         let pressed = self.record_pressed;
 
         div()
+            .relative()
             .min_h(px(86.0))
             .py_1()
             .flex()
             .items_center()
             .justify_between()
             .gap_2()
+            .child(halo_layer)
             // 左侧快捷键提示
             .child(
                 div()
@@ -2189,7 +2455,7 @@ impl RecorderView {
             .with_animation(
                 "pending-deck-enter",
                 enter_animation(DURATION_PANEL_MS),
-                |el, t| el.opacity(t).mt(px((1.0 - t) * 4.0)),
+                |el, t| el.opacity(t).top(px((1.0 - t) * 4.0)),
             )
             // 顶行：标题 + 实际时长/文件大小/格式
             .child(
@@ -2378,13 +2644,16 @@ impl RecorderView {
             )
     }
 
-    /// 紧凑保存完成回执（展示文件名、时长大小与快捷打开/复制，无多余厚重卡片）。
+    /// 紧凑保存完成回执（展示文件名、时长大小与快捷打开/复制，含 M5 轻弹入场与渐进对勾描绘）。
+    #[allow(clippy::too_many_arguments)]
     fn render_saved_receipt(
         &self,
         p: Palette,
         res: &RecordingResult,
         copied_to_clipboard: bool,
         saved_recently: bool,
+        save_t: Option<f32>,
+        reduce_motion: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let file_name = res
@@ -2395,6 +2664,37 @@ impl RecorderView {
             .to_string();
         let full_path_str = res.path.to_string_lossy().into_owned();
         let path_for_explore = res.path.clone();
+
+        let (receipt_opacity, receipt_top_offset, check_progress) = match save_t {
+            Some(sv) if !reduce_motion => {
+                let pop_t = ((sv - 0.16) / 0.42).clamp(0.0, 1.0);
+                let opacity = ease_out_cubic(pop_t);
+                let y_off = (1.0 - ease_out_back(pop_t)) * (-8.0);
+                let chk_t = ease_out_cubic(((sv - 0.36) / 0.48).clamp(0.0, 1.0));
+                (opacity, y_off, Some(chk_t))
+            }
+            _ => (1.0, 0.0, None),
+        };
+
+        let check_el = if let Some(prog) = check_progress {
+            let fg = p.success_fg;
+            div()
+                .flex_none()
+                .w(px(14.5))
+                .h(px(14.5))
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            paint_animated_checkmark(bounds, prog, fg, window);
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element()
+        } else {
+            icon(ICON_CHECK, 14.5, p.success_fg).into_any_element()
+        };
 
         div()
             .id("saved-receipt-strip")
@@ -2412,14 +2712,11 @@ impl RecorderView {
             } else {
                 rgb(p.grid_line)
             })
+            .opacity(receipt_opacity)
+            .top(px(receipt_top_offset))
             .flex()
             .flex_col()
             .gap_2()
-            .with_animation(
-                "saved-receipt-enter",
-                enter_animation(DURATION_STATE_MS),
-                |el, t| el.opacity(t),
-            )
             .child(
                 div()
                     .flex()
@@ -2435,7 +2732,7 @@ impl RecorderView {
                             .items_center()
                             .gap_1p5()
                             .tooltip(tooltip_view(p, full_path_str))
-                            .child(icon(ICON_CHECK, 14.5, p.success_fg))
+                            .child(check_el)
                             .child(
                                 div()
                                     .flex_1()

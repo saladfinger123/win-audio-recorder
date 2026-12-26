@@ -1,17 +1,21 @@
 use crate::audio::OutputFormat;
 use crate::platform::{format_hms_parts, format_size};
 use crate::ui::components::{format_code, keycap};
+use crate::ui::fx::{
+    OledWaveformRenderState, Spark, paint_oled_fx_overlay, paint_oled_waveform,
+};
 use crate::ui::motion::{
     DURATION_STATE_MS, MeterBallistics, enter_animation, recording_pulse_animation,
 };
 use crate::ui::tokens::{
-    OLED_ACCENT, OLED_GRID_SUBTLE, OLED_HAIRLINE, OLED_SEG_AMBER, OLED_SEG_NOMINAL, OLED_SEG_OFF,
-    OLED_SEG_SUCCESS, OLED_TEXT_BRIGHT, OLED_TEXT_COLON, OLED_TEXT_COLON_STANDBY, OLED_TEXT_MUTED,
-    OLED_TEXT_STANDBY, OLED_WAVE_ACTIVE, OLED_WAVE_FROZEN, OLED_WAVE_HISTORY, OLED_WAVE_IDLE,
+    OLED_ACCENT, OLED_HAIRLINE, OLED_SEG_AMBER, OLED_SEG_NOMINAL, OLED_SEG_OFF, OLED_SEG_SUCCESS,
+    OLED_TEXT_BRIGHT, OLED_TEXT_COLON, OLED_TEXT_COLON_STANDBY, OLED_TEXT_MUTED, OLED_TEXT_STANDBY,
     Palette, RADIUS_OLED, RADIUS_SM, TEXT_CAPTION, TEXT_LABEL, TEXT_TIMECODE, font_mono, font_ui,
-    lerp_rgb, oled_inset_shadows,
+    oled_inset_shadows,
 };
-use gpui::{AnimationExt as _, FontWeight, div, prelude::*, px, rgb, rgba};
+use gpui::{AnimationExt as _, FontWeight, canvas, div, prelude::*, px, rgb, rgba};
+use std::cell::Cell;
+use std::rc::Rc;
 
 const METER_SEGMENTS: usize = 24;
 const ESC_DOUBLE_PRESS_WINDOW_SECS: f32 = 2.0;
@@ -23,7 +27,7 @@ pub(crate) enum MicChannelState {
     Unavailable,
 }
 
-/// 凹陷式 OLED 实时遥测视窗（时间码第一视觉焦点 + 48 柱实时/冻结波形 + 双路 24 段 LED 电平表）。
+/// 凹陷式 OLED 实时遥测视窗（时间码第一视觉焦点 + 48 柱实时/余辉/封存声波 + 双路 24 段 LED 电平表 + 火花/汇聚叠加层）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_oled_viewport(
     p: Palette,
@@ -36,7 +40,9 @@ pub(crate) fn render_oled_viewport(
     live_bytes: u64,
     sys_meter: MeterBallistics,
     mic_meter: MeterBallistics,
-    waveform: &[f32],
+    waveform_fx: OledWaveformRenderState,
+    sparks: Vec<Spark>,
+    oled_wave_origin: Rc<Cell<(f32, f32)>>,
     esc_remaining: Option<f32>,
 ) -> impl IntoElement {
     let (status_code, status_dot_color, status_text_color) = if is_recording {
@@ -98,6 +104,13 @@ pub(crate) fn render_oled_viewport(
 
     let mic_enabled = mic_state == MicChannelState::Active;
     let meters_showing = is_recording || !sys_meter.is_settled() || !mic_meter.is_settled();
+    let boot_t = waveform_fx.boot_t;
+    let save_t = waveform_fx.save_t;
+    let reduce_motion = waveform_fx.reduce_motion;
+    let wf_abs_center = Rc::new(Cell::new((0.0_f32, 0.0_f32)));
+    let wf_abs_center_for_wave = Rc::clone(&wf_abs_center);
+    let wf_abs_center_for_overlay = Rc::clone(&wf_abs_center);
+    let oled_wave_origin_for_overlay = Rc::clone(&oled_wave_origin);
 
     div()
         .relative()
@@ -179,8 +192,8 @@ pub(crate) fn render_oled_viewport(
                 .child(div().px(px(1.0)).text_color(rgb(colon_color)).child(":"))
                 .child(div().text_color(rgb(digit_color)).child(ss)),
         )
-        // 48 柱实时 / 冻结声波（含中心基准线、低对比参考刻度与最新采样强调）
-        .child(render_oled_waveform(waveform, is_recording, has_pending))
+        // 48 柱实时 / 余辉 / 封存声波（单 canvas 绘制，含中心基准线、亚像素滚屏、残影与扫描线）
+        .child(render_oled_waveform(waveform_fx, wf_abs_center_for_wave))
         // 双路 24 段 LED 电平表 + 零高度抖动双按 Esc 覆盖确认条
         .child(
             div()
@@ -197,6 +210,7 @@ pub(crate) fn render_oled_viewport(
                     is_recording,
                     meters_showing,
                     MeterChannelMode::Enabled,
+                    boot_t,
                 ))
                 .child(render_led_meter_row(
                     "MIC",
@@ -212,90 +226,66 @@ pub(crate) fn render_oled_viewport(
                         MicChannelState::MutedByUser => MeterChannelMode::Off,
                         MicChannelState::Unavailable => MeterChannelMode::Unavailable,
                     },
+                    boot_t,
                 ))
                 // 首次按 Esc 时原位覆盖在电平区，不改变整体窗口高度、不推挤下方主按钮
                 .when_some(esc_remaining, |el, rem| {
                     el.child(render_esc_overlay(p, rem))
                 }),
         )
+        // 非交互效果叠加画布：M4 瞬态火花 + M5 保存绿色光点落向下方回执
+        .child(
+            canvas(
+                move |oled_bounds, _, _| {
+                    let (wf_right, wf_cy) = wf_abs_center_for_overlay.get();
+                    if wf_cy > 0.0 {
+                        let local_x = (wf_right - f32::from(oled_bounds.origin.x) - 2.0)
+                            .clamp(16.0, f32::from(oled_bounds.size.width) - 4.0);
+                        let local_y = (wf_cy - f32::from(oled_bounds.origin.y))
+                            .clamp(16.0, f32::from(oled_bounds.size.height) - 16.0);
+                        oled_wave_origin_for_overlay.set((local_x, local_y));
+                        local_y
+                    } else {
+                        132.0_f32
+                    }
+                },
+                move |bounds, wave_center_y, window, _| {
+                    paint_oled_fx_overlay(
+                        bounds,
+                        &sparks,
+                        save_t,
+                        wave_center_y,
+                        reduce_motion,
+                        window,
+                    );
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
 }
 
-fn render_oled_waveform(bars: &[f32], is_recording: bool, is_frozen: bool) -> impl IntoElement {
-    let total = bars.len().max(1);
-    let show_bars = is_recording || is_frozen || bars.iter().any(|&v| v > 0.005);
-
+fn render_oled_waveform(
+    state: OledWaveformRenderState,
+    wf_abs_center: Rc<Cell<(f32, f32)>>,
+) -> impl IntoElement {
     div()
         .relative()
         .h(px(52.0))
         .w_full()
-        .flex()
-        .items_center()
-        // 极低对比度上下 25% 参考刻度线
         .child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(px(13.0))
-                .h(px(1.0))
-                .bg(rgb(OLED_GRID_SUBTLE)),
-        )
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom(px(13.0))
-                .h(px(1.0))
-                .bg(rgb(OLED_GRID_SUBTLE)),
-        )
-        // 中心基准线
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(px(25.5))
-                .h(px(1.0))
-                .bg(rgb(OLED_HAIRLINE)),
-        )
-        // 48 柱声波主体
-        .child(
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(2.0))
-                .children(bars.iter().enumerate().map(|(idx, &amp)| {
-                    let clamped = amp.clamp(0.0, 1.0);
-                    let height = if show_bars {
-                        3.0 + clamped * 45.0
-                    } else {
-                        3.0
-                    };
-                    let recency = (idx + 1) as f32 / total as f32;
-                    let is_write_head = is_recording && idx + 2 >= total;
-                    let color = if !show_bars || clamped <= 0.025 {
-                        if is_write_head {
-                            lerp_rgb(OLED_WAVE_IDLE, OLED_ACCENT, 0.35)
-                        } else {
-                            OLED_WAVE_IDLE
-                        }
-                    } else if is_frozen {
-                        lerp_rgb(OLED_WAVE_HISTORY, OLED_WAVE_FROZEN, recency)
-                    } else if clamped > 0.72 || is_write_head {
-                        OLED_ACCENT
-                    } else {
-                        // 左侧历史采样较柔和，右侧最新采样更明亮，建立清晰时间层次
-                        lerp_rgb(OLED_WAVE_HISTORY, OLED_WAVE_ACTIVE, 0.35 + 0.65 * recency)
-                    };
-                    div()
-                        .flex_1()
-                        .h(px(height))
-                        .rounded(px(1.0))
-                        .bg(rgb(color))
-                })),
+            canvas(
+                move |bounds, _, _| {
+                    wf_abs_center.set((
+                        f32::from(bounds.right()),
+                        f32::from(bounds.center().y),
+                    ));
+                },
+                move |bounds, _, window, _| {
+                    paint_oled_waveform(bounds, state, window);
+                },
+            )
+            .size_full(),
         )
 }
 
@@ -312,6 +302,7 @@ fn render_led_meter_row(
     is_live: bool,
     show_ballistics: bool,
     mode: MeterChannelMode,
+    boot_t: Option<f32>,
 ) -> impl IntoElement {
     let clamped = meter.display.clamp(0.0, 1.0);
     let peak = meter.peak.clamp(0.0, 1.0);
@@ -368,7 +359,11 @@ fn render_led_meter_row(
                     let is_peak_hold = peak_idx == Some(idx) && idx >= lit_count;
                     let is_lit = idx < lit_count || is_peak_hold;
                     let ratio = (idx + 1) as f32 / METER_SEGMENTS as f32;
-                    let color = if !is_lit {
+                    let boot_sweep = boot_t
+                        .is_some_and(|bt| (ratio - (bt - 0.35) / 0.50).abs() < 0.09);
+                    let color = if boot_sweep {
+                        OLED_ACCENT
+                    } else if !is_lit {
                         OLED_SEG_OFF
                     } else if ratio > 0.92 {
                         OLED_ACCENT

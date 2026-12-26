@@ -274,6 +274,9 @@ pub struct RecorderStore {
     pub frozen_waveform: Vec<f32>,
     pub last_result: Option<RecordingResult>,
     pub last_saved_at: Option<Instant>,
+    pub boot_fx_played: bool,
+    pub save_seq: u64,
+    pub discard_seq: u64,
     pub copied_to_clipboard: bool,
     pub compact_always_on_top: bool,
     pub error_message: Option<String>,
@@ -342,6 +345,9 @@ impl RecorderStore {
             frozen_waveform: Vec::new(),
             last_result: None,
             last_saved_at: None,
+            boot_fx_played: false,
+            save_seq: 0,
+            discard_seq: 0,
             copied_to_clipboard: false,
             compact_always_on_top: true,
             error_message: None,
@@ -870,6 +876,7 @@ impl RecorderStore {
         self.copied_to_clipboard = true;
         self.last_result = Some(saved);
         self.last_saved_at = Some(Instant::now());
+        self.save_seq = self.save_seq.wrapping_add(1);
         self.error_message = None;
         self.sync_tray_now();
         cx.notify();
@@ -918,6 +925,7 @@ impl RecorderStore {
         self._discard_arm_task = None;
         self.save_dir_error = None;
         self.frozen_waveform.clear();
+        self.discard_seq = self.discard_seq.wrapping_add(1);
         if let Err(err) = std::fs::remove_file(&pending.path)
             && err.kind() != std::io::ErrorKind::NotFound
         {
@@ -1023,6 +1031,7 @@ impl RecorderStore {
             self.copied_to_clipboard = true;
             self.last_result = Some(res);
             self.last_saved_at = Some(Instant::now());
+            self.save_seq = self.save_seq.wrapping_add(1);
         }
         if errors.is_empty() {
             self.error_message = None;

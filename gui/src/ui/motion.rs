@@ -10,8 +10,26 @@ pub(crate) const DURATION_STATE_MS: u64 = 150;
 pub(crate) const DURATION_PANEL_MS: u64 = 200;
 pub(crate) const DURATION_THEME_MS: u64 = 200;
 pub(crate) const DURATION_TOAST_IN_MS: u64 = 190;
-pub(crate) const DURATION_SAVED_FEEDBACK_MS: u64 = 420;
+pub(crate) const DURATION_SAVED_FEEDBACK_MS: u64 = 680;
 pub(crate) const DURATION_REC_PULSE_MS: u64 = 1400;
+
+// P0 动效时长与物理常量（M1–M5）
+pub(crate) const DURATION_BOOT_MS: u64 = 900;
+pub(crate) const DURATION_IGNITION_RING_MS: u64 = 520;
+pub(crate) const DURATION_IGNITION_RING_DELAY_MS: u64 = 110;
+pub(crate) const DURATION_IGNITION_WAVE_MS: u64 = 420;
+pub(crate) const DURATION_FREEZE_MS: u64 = 520;
+pub(crate) const DURATION_HALO_RETRACT_MS: u64 = 240;
+pub(crate) const DURATION_SAVE_CONVERGE_MS: u64 = 620;
+pub(crate) const DURATION_DISCARD_FADE_MS: u64 = 260;
+
+/// 装饰动画帧周期（17ms ≈ 58.8fps，高刷屏上也严格不超过 60fps）。
+pub(crate) const FX_FRAME_INTERVAL_MS: u64 = 17;
+/// M4 峰值残影衰减速率（约 0.9 / 秒）。
+pub(crate) const AFTERGLOW_DECAY_PER_SEC: f32 = 0.9;
+/// audio.rs 每 40ms 推入一根新波形柱（2 × 960 帧 @ 48kHz）。
+pub(crate) const WAVEFORM_BAR_INTERVAL_SECS: f32 = 0.04;
+pub(crate) const WAVEFORM_FRAMES_PER_BAR: u64 = 1920;
 
 /// 硬件按键按压与回弹弹簧（接近临界阻尼，有实体回弹感但无明显过冲）。
 pub(crate) fn spring_tactile() -> SpringConfig {
@@ -47,6 +65,21 @@ pub(crate) fn ease_in_out_cubic(t: f32) -> f32 {
     } else {
         1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
     }
+}
+
+/// 加速落入动效：Ease-In Quad。
+pub(crate) fn ease_in_quad(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t
+}
+
+/// 轻微弹性弹入：Ease-Out Back（用于回执卡片轻弹入场）。
+pub(crate) fn ease_out_back(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let c1 = 1.35_f32;
+    let c3 = c1 + 1.0;
+    let u = t - 1.0;
+    1.0 + c3 * u * u * u + c1 * u * u
 }
 
 /// REC 呼吸灯（1400ms 低频克制亮度微脉动，自动遵守 `App::reduce_motion`）。
