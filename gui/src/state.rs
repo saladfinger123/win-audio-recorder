@@ -792,10 +792,11 @@ impl RecorderStore {
                     let _ = std::fs::remove_file(&temp_path);
                     self.error_message = Some(format!("停止录音失败：{err}"));
                 } else {
-                    // 若磁盘已有有效音频但封包返回错误，仍进入待保存确认并附上明确警告
+                    // 若磁盘已有有效音频但封包返回错误，仍进入待保存确认并标记时长未知（删除时强制二次确认）
                     self.pending_save = Some(RecordingResult {
                         path: temp_path,
                         duration_secs: 0.0,
+                        duration_unknown: true,
                         file_size_bytes: file_len,
                         format: fmt,
                         warnings: vec![format!("停录封包异常（{err}），已保留暂存音频供确认保存。")],
@@ -874,12 +875,16 @@ impl RecorderStore {
         cx.notify();
     }
 
-    /// 处理待保存区「不保存」点击：>= 30 秒录音首次点击进入 3 秒二次确认态，二次点击才删除；< 30 秒单次删除（A4）。
+    /// 处理待保存区「不保存」点击：未知时长或 ≥ 30 秒录音首次点击进入 3 秒二次确认态，二次点击才删除；已知 < 30 秒单次删除（A4）。
     pub fn request_discard_pending(&mut self, cx: &mut Context<Self>) {
-        let Some(duration_secs) = self.pending_save.as_ref().map(|p| p.duration_secs) else {
+        let Some(known_duration) = self
+            .pending_save
+            .as_ref()
+            .map(|p| (!p.duration_unknown).then_some(p.duration_secs))
+        else {
             return;
         };
-        if !self.discard_arm.click_for_duration(duration_secs, Instant::now()) {
+        if !self.discard_arm.click_for_recording(known_duration, Instant::now()) {
             let task = cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(
@@ -982,6 +987,7 @@ impl RecorderStore {
                     last_saved = Some(RecordingResult {
                         path: dst,
                         duration_secs: 0.0,
+                        duration_unknown: true,
                         file_size_bytes: size,
                         format: if orphan.is_wav {
                             OutputFormat::Wav

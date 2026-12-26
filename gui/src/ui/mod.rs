@@ -85,6 +85,33 @@ pub(crate) fn should_handle_global_enter(root_is_focused: bool) -> bool {
     root_is_focused
 }
 
+/// 主窗口录音阶段，用于检测状态切换并自动归还键盘焦点至根容器。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecorderUiPhase {
+    Idle,
+    Recording,
+    PendingSave,
+}
+
+pub(crate) fn recorder_ui_phase(is_recording: bool, has_pending: bool) -> RecorderUiPhase {
+    if is_recording {
+        RecorderUiPhase::Recording
+    } else if has_pending {
+        RecorderUiPhase::PendingSave
+    } else {
+        RecorderUiPhase::Idle
+    }
+}
+
+/// 录音阶段切换（含 Esc Esc、托盘、会议卡片、迷你条、异常中断）或焦点脱离当前树时，均需将焦点归还根容器。
+pub(crate) fn should_refocus_root(
+    prev_phase: RecorderUiPhase,
+    next_phase: RecorderUiPhase,
+    focused_in_root_subtree: bool,
+) -> bool {
+    prev_phase != next_phase || !focused_in_root_subtree
+}
+
 /// 主窗口视图（绑定 App 级 RecorderStore，销毁主窗口或切换迷你模式均不丢失录音状态）。
 pub struct RecorderView {
     pub focus_handle: FocusHandle,
@@ -94,6 +121,8 @@ pub struct RecorderView {
     show_output_picker: bool,
     show_input_picker: bool,
     record_pressed: bool,
+    last_phase: RecorderUiPhase,
+    last_control_mask: u32,
     last_theme: ThemeMode,
     theme_transition: Option<(ThemeMode, Instant)>,
     sys_meter: MeterBallistics,
@@ -111,8 +140,14 @@ impl RecorderView {
         on_enter_compact: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial_theme = store.read(cx).theme;
-        let initial_frozen = store.read(cx).frozen_waveform.clone();
+        let (initial_theme, initial_frozen, initial_phase) = {
+            let s = store.read(cx);
+            (
+                s.theme,
+                s.frozen_waveform.clone(),
+                recorder_ui_phase(s.is_recording(), s.has_pending()),
+            )
+        };
         let mut waveform = WaveformSmoother::default();
         if !initial_frozen.is_empty() {
             waveform.freeze(&initial_frozen);
@@ -173,6 +208,8 @@ impl RecorderView {
             show_output_picker: false,
             show_input_picker: false,
             record_pressed: false,
+            last_phase: initial_phase,
+            last_control_mask: 0,
             last_theme: initial_theme,
             theme_transition: None,
             sys_meter: MeterBallistics::default(),
@@ -323,7 +360,7 @@ impl RecorderView {
 }
 
 impl Render for RecorderView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let reduce_motion = cx.reduce_motion();
         let (
             theme,
@@ -504,10 +541,48 @@ impl Render for RecorderView {
         );
         let update_blocked_by_audio = is_recording || has_pending;
 
+        // 录音状态切换（任何入口触发）或可见控件结构变化导致聚焦控件消失时，自动归还焦点到根容器
+        let current_phase = recorder_ui_phase(is_recording, has_pending);
+        let prev_phase = self.last_phase;
+        self.last_phase = current_phase;
+        let control_mask: u32 = ((is_recording as u32) << 0)
+            | ((has_pending as u32) << 1)
+            | ((has_saved as u32) << 2)
+            | (((!orphan_recordings.is_empty()) as u32) << 3)
+            | ((show_update_banner as u32) << 4)
+            | ((save_dir_error.is_some() as u32) << 5)
+            | ((self.routing_expanded as u32) << 6)
+            | ((self.show_output_picker as u32) << 7)
+            | ((self.show_input_picker as u32) << 8)
+            | ((has_custom_save_dir as u32) << 9);
+        let mask_changed = control_mask != self.last_control_mask;
+        self.last_control_mask = control_mask;
+
+        let focused_in_root = self.focus_handle.contains_focused(window, cx);
+        if should_refocus_root(prev_phase, current_phase, focused_in_root) {
+            let fh = self.focus_handle.clone();
+            window.defer(cx, move |window, cx| {
+                fh.focus(window, cx);
+            });
+        } else if mask_changed {
+            // 某些子控件（如横幅、选择器或默认目录按钮）卸载后需在下一帧确认焦点仍在根子树内
+            let fh = self.focus_handle.clone();
+            window.on_next_frame(move |window, cx| {
+                if !fh.contains_focused(window, cx) {
+                    fh.focus(window, cx);
+                }
+            });
+        }
+
         div()
             .id("recorder-root")
             .track_focus(&self.focus_handle)
             .tab_stop(false)
+            // 鼠标按下在捕获阶段保持焦点在根容器并阻止子控件自动抢占焦点（不阻断点击、按压态与滚轮滚动）
+            .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                this.focus_handle.focus(window, cx);
+                window.prevent_default();
+            }))
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
             .flex()
@@ -2020,7 +2095,6 @@ impl RecorderView {
                             )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.record_pressed = false;
-                                let was_rec = this.store.read(cx).is_recording();
                                 this.store.update(cx, |s, cx| {
                                     if s.is_recording() {
                                         s.stop_recording(cx);
@@ -2028,9 +2102,8 @@ impl RecorderView {
                                         s.start_recording(cx);
                                     }
                                 });
-                                if was_rec {
-                                    this.focus_handle.focus(window, cx);
-                                }
+                                // 无论开始还是停止录音（含 Tab+Enter 激活），均立即将焦点归还根容器，防止二次 Enter/Space 误停录
+                                this.focus_handle.focus(window, cx);
                             }))
                             // 按压下沉 1.5px + 微缩至 ~0.97 弹簧反馈
                             .with_spring(
@@ -2152,7 +2225,11 @@ impl RecorderView {
                             .text_color(rgb(p.text_secondary))
                             .child(format!(
                                 "{} · {} · {}",
-                                format_hms(res.duration_secs),
+                                if res.duration_unknown {
+                                    "时长未知".to_string()
+                                } else {
+                                    format_hms(res.duration_secs)
+                                },
                                 format_size(res.file_size_bytes),
                                 format_short(res.format)
                             )),
@@ -3576,5 +3653,41 @@ mod tests {
     fn test_global_enter_only_when_root_focused() {
         assert!(should_handle_global_enter(true));
         assert!(!should_handle_global_enter(false));
+    }
+
+    #[test]
+    fn test_recorder_phase_and_refocus_root_rules() {
+        assert_eq!(recorder_ui_phase(false, false), RecorderUiPhase::Idle);
+        assert_eq!(recorder_ui_phase(true, false), RecorderUiPhase::Recording);
+        assert_eq!(recorder_ui_phase(false, true), RecorderUiPhase::PendingSave);
+
+        // 同阶段且焦点仍在根子树内：不干扰 Tab 焦点
+        assert!(!should_refocus_root(
+            RecorderUiPhase::Idle,
+            RecorderUiPhase::Idle,
+            true
+        ));
+        // 任意状态切换（开始、停录、保存/丢弃）：必须归还根焦点
+        assert!(should_refocus_root(
+            RecorderUiPhase::Idle,
+            RecorderUiPhase::Recording,
+            true
+        ));
+        assert!(should_refocus_root(
+            RecorderUiPhase::Recording,
+            RecorderUiPhase::PendingSave,
+            true
+        ));
+        assert!(should_refocus_root(
+            RecorderUiPhase::PendingSave,
+            RecorderUiPhase::Idle,
+            true
+        ));
+        // 聚焦控件消失导致焦点脱离根子树：必须归还根焦点
+        assert!(should_refocus_root(
+            RecorderUiPhase::Idle,
+            RecorderUiPhase::Idle,
+            false
+        ));
     }
 }

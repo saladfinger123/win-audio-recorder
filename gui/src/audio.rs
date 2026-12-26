@@ -287,6 +287,8 @@ pub struct RecordingConfig {
 pub struct RecordingResult {
     pub path: PathBuf,
     pub duration_secs: f64,
+    /// 为 `true` 表示停录异常回落导致实际时长未知，删除时必须二次确认。
+    pub duration_unknown: bool,
     pub file_size_bytes: u64,
     pub format: OutputFormat,
     pub warnings: Vec<String>,
@@ -850,6 +852,7 @@ fn finalize_recording_writer(
             return Ok(RecordingResult {
                 path: out_path,
                 duration_secs,
+                duration_unknown: false,
                 file_size_bytes,
                 format,
                 warnings: metrics.warnings_snapshot(),
@@ -863,6 +866,7 @@ fn finalize_recording_writer(
     Ok(RecordingResult {
         path: out_path,
         duration_secs,
+        duration_unknown: false,
         file_size_bytes,
         format,
         warnings: metrics.warnings_snapshot(),

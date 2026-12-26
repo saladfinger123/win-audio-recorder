@@ -660,7 +660,15 @@ impl DiscardArmGuard {
     }
 
     pub fn requires_confirm_for_duration(duration_secs: f64) -> bool {
-        duration_secs.is_finite() && duration_secs >= DISCARD_CONFIRM_MIN_SECS
+        !duration_secs.is_finite() || duration_secs >= DISCARD_CONFIRM_MIN_SECS
+    }
+
+    /// 未知时长（`None`）或 ≥ 30 秒录音一律要求二次确认，防止异常封包回落时单点误删。
+    pub fn requires_confirm_for_recording(duration_secs: Option<f64>) -> bool {
+        match duration_secs {
+            None => true,
+            Some(secs) => Self::requires_confirm_for_duration(secs),
+        }
     }
 
     pub fn is_armed(&mut self, now: Instant) -> bool {
@@ -693,8 +701,13 @@ impl DiscardArmGuard {
         false
     }
 
+    #[cfg(test)]
     pub fn click_for_duration(&mut self, duration_secs: f64, now: Instant) -> bool {
         self.click_with_requirement(Self::requires_confirm_for_duration(duration_secs), now)
+    }
+
+    pub fn click_for_recording(&mut self, duration_secs: Option<f64>, now: Instant) -> bool {
+        self.click_with_requirement(Self::requires_confirm_for_recording(duration_secs), now)
     }
 
     pub fn reset(&mut self) {
@@ -1366,6 +1379,15 @@ mod tests {
         assert!(!guard.is_armed(t2 + Duration::from_millis(3100)));
         assert!(!guard.click_for_duration(120.0, t2 + Duration::from_millis(3100)));
         assert!(guard.click_for_duration(120.0, t2 + Duration::from_millis(4500)));
+
+        // 未知时长（如停录异常回落）与非有限时长必须要求二次确认
+        let t3 = base + Duration::from_secs(20);
+        assert!(DiscardArmGuard::requires_confirm_for_recording(None));
+        assert!(DiscardArmGuard::requires_confirm_for_recording(Some(f64::NAN)));
+        assert!(!DiscardArmGuard::requires_confirm_for_recording(Some(10.0)));
+        assert!(!guard.click_for_recording(None, t3));
+        assert!(guard.is_armed(t3 + Duration::from_secs(1)));
+        assert!(guard.click_for_recording(None, t3 + Duration::from_secs(2)));
     }
 
     #[test]
